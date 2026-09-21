@@ -1,3 +1,18 @@
+calamares (3.4.3-1) UNRELEASED; urgency=medium
+
+  UNRELEASED, waiting for kf 6.30 to settle down
+
+  [ Nicholas D Steeves ]
+  * Add 0001-use-Debian-rootfs-btrfs-subvol.patch to create the same
+    layout as debian-installer. (Closes: #1104552, #1110763, #1050292)
+
+  [ Jonathan Carter ]
+  * New upstream release (Closes: #1143448)
+  * Update some dangling locations for Codeberg move: (Closes: #1148139)
+    - Update homepage in debian/control
+
+ -- Jonathan Carter <jcc@debian.org>  Mon, 21 Sep 2026 11:39:10 +0200
+
 calamares (3.4.2-1) unstable; urgency=medium
 
   * New upstream release
