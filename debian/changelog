@@ -1,6 +1,4 @@
-calamares (3.4.3-1) UNRELEASED; urgency=medium
-
-  UNRELEASED, waiting for kf 6.30 to settle down
+calamares (3.4.3-1) unstable; urgency=medium
 
   [ Nicholas D Steeves ]
   * Add 0001-use-Debian-rootfs-btrfs-subvol.patch to create the same
