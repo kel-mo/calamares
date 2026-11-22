@@ -6,6 +6,7 @@ Uploaders: Jonathan Carter <jcc@debian.org>
 Build-Depends: cmake,
                cryptsetup <!nocheck>,
                debhelper-compat (= 13),
+               dh-sequence-kf6,
                extra-cmake-modules,
                gettext,
 	       libcrypt-dev,
