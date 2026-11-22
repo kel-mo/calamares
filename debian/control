@@ -22,6 +22,7 @@ Build-Depends-Arch:
                libkf6parts-dev,
                libkf6service-dev,
                libkf6solid-dev,
+               libkirigami-dev,
                libkpmcore-dev,
                libparted-dev,
                libpolkit-qt6-1-dev,
@@ -33,11 +34,11 @@ Build-Depends-Arch:
                pkg-kde-tools,
                pkexec,
                python3:any,
-               qml-module-qtquick-layouts,
-               qml-module-qtquick-privatewidgets,
-               qml-module-qtquick-window2,
-               qml-module-qtquick2,
+               qml6-module-qtlocation,
+               qml6-module-qtpositioning,
+               qml6-module-qt5compat-graphicaleffects,
                qt6-base-dev,
+               qt6-declarative-dev,
                qt6-svg-dev
 Standards-Version: 4.7.3
 Rules-Requires-Root: no
