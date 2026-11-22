@@ -5,7 +5,8 @@ Maintainer: Debian Qt/KDE Maintainers <debian-qt-kde@lists.debian.org>
 Uploaders: Jonathan Carter <jcc@debian.org>
 Build-Depends: cmake,
                cryptsetup <!nocheck>,
-               debhelper-compat (= 13),
+               debhelper-compat (= 14),
+               dh-sequence-single-binary,
                dh-sequence-kf6,
                extra-cmake-modules,
                gettext,
@@ -44,7 +45,7 @@ Vcs-Git: https://salsa.debian.org/qt-kde-team/extras/calamares.git
 
 Package: calamares
 Architecture: linux-any
-Depends: os-prober, ${misc:Depends}, ${shlibs:Depends}
+Depends: os-prober
 Recommends: btrfs-progs, squashfs-tools, qml6-module-qtquick-window
 Replaces: calamares-extensions (<< 3.3.12-1)
 Breaks: calamares-extensions (<<3.3.12-1)
