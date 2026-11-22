@@ -4,12 +4,13 @@ Priority: optional
 Maintainer: Debian Qt/KDE Maintainers <debian-qt-kde@lists.debian.org>
 Uploaders: Jonathan Carter <jcc@debian.org>
 Build-Depends: cmake,
-               cryptsetup <!nocheck>,
                debhelper-compat (= 14),
                dh-sequence-single-binary,
                dh-sequence-kf6,
+Build-Depends-Arch:
                dh-sequence-qmldeps,
                extra-cmake-modules,
+               cryptsetup <!nocheck>,
                gettext,
                libcrypt-dev,
                libkf6config-dev,
