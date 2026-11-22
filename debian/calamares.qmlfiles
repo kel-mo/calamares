@@ -1,0 +1,21 @@
+-rootPath
+    ${QMLDEPS_AUTODETECT_MODULES}
+-qmlFiles
+    ${QMLDEPS_AUTODETECT_FILES}
+-qrcFiles
+    src/calamares/calamares.qrc
+    src/libcalamaresui/libcalamaresui.qrc
+    src/modules/finishedq/finishedq-qt6.qrc
+    src/modules/keyboard/keyboard.qrc
+    src/modules/keyboardq/keyboardq-qt6.qrc
+    src/modules/locale/locale.qrc
+    src/modules/localeq/localeq-qt6.qrc
+    src/modules/notesqml/notesqml.qrc
+    src/modules/packagechooser/packagechooser.qrc
+    src/modules/packagechooserq/packagechooserq-qt6.qrc
+    src/modules/plasmalnf/page_plasmalnf.qrc
+    src/modules/summaryq/summaryq-qt6.qrc
+    src/modules/tracking/page_trackingstep.qrc
+    src/modules/users/users.qrc
+    src/modules/usersq/usersq-qt6.qrc
+    src/modules/welcomeq/welcomeq-qt6.qrc
