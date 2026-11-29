@@ -1,0 +1,2 @@
+dracutlukscfg-keyfile-exists.patch
+luksbootkeyfile-skip-esp-initramfs.patch
