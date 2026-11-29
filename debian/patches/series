@@ -1,2 +1,3 @@
 dracutlukscfg-keyfile-exists.patch
+openrcdmcryptcfg-keyfile-exists.patch
 luksbootkeyfile-skip-esp-initramfs.patch

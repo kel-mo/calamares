@@ -1,0 +1,34 @@
+Description: Only use the key file if there is one
+ openrcdmcryptcfg writes key=/crypto_keyfile.bin for each encrypted
+ partition other than / and swap, unless /boot is a separate
+ unencrypted partition, without checking that the file exists. When
+ luksbootkeyfile skips the key file, dmcrypt cannot open those
+ partitions with it at boot.
+ .
+ Check for the key file in the target, as fstab does for crypttab, and
+ leave the key out without it, so dmcrypt asks for the passphrase.
+Author: Kel Modderman <kelvmod@gmail.com>
+Forwarded: not-yet
+Last-Update: 2026-11-29
+---
+diff --git a/src/modules/openrcdmcryptcfg/main.py b/src/modules/openrcdmcryptcfg/main.py
+index 06f21da4b..7dbfb11c1 100644
+--- a/src/modules/openrcdmcryptcfg/main.py
++++ b/src/modules/openrcdmcryptcfg/main.py
+@@ -30,6 +30,7 @@ def write_dmcrypt_conf(partitions, root_mount_point, dmcrypt_conf_path):
+     crypto_target = ""
+     crypto_source = ""
+     unencrypted_separate_boot = any(p["mountPoint"] == "/boot" and "luksMapperName" not in p for p in partitions)
++    has_keyfile = os.path.isfile(os.path.join(root_mount_point, "crypto_keyfile.bin"))
+ 
+     for partition in partitions:
+         has_luks = "luksMapperName" in partition
+@@ -48,7 +49,7 @@ def write_dmcrypt_conf(partitions, root_mount_point, dmcrypt_conf_path):
+                 dmcrypt_file.write("\ntarget=" + crypto_target)
+                 dmcrypt_file.write("\nsource=" + crypto_source)
+                 # Don't use keyfile if boot is unencrypted, keys must not be stored on unencrypted partitions
+-                if not unencrypted_separate_boot:
++                if has_keyfile and not unencrypted_separate_boot:
+                     dmcrypt_file.write("\nkey=/crypto_keyfile.bin")
+                 dmcrypt_file.write("\n")
+ 
