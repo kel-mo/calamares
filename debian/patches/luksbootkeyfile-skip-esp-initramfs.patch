@@ -1,0 +1,193 @@
+Description: Skip the key file when the initramfs is on the ESP
+ luksbootkeyfile adds a key file to the encrypted root, and the
+ initramfs configuration modules put it into the initramfs, unless /boot
+ is a separate unencrypted partition. That only covers GRUB, which
+ unlocks LUKS itself and reads the initramfs from the encrypted /boot.
+ systemd-boot cannot unlock LUKS: the bootloader module installs each
+ kernel with kernel-install, which puts the kernel and its initramfs on
+ the EFI system partition. With the ESP mounted at /boot/efi and no
+ separate /boot partition, the key file ends up in an initramfs on the
+ unencrypted ESP, where anyone with the disk can read it and unlock the
+ root filesystem. The installed system boots without asking for the
+ passphrase.
+ .
+ luksbootkeyfile runs before the bootloader module, and the choice of
+ bootloader is not in global storage unless efiBootLoaderVar is used,
+ so let luksbootkeyfile.conf name the EFI bootloader with the same
+ efiBootLoader and efiBootLoaderVar keys as bootloader.conf. On EFI
+ systems, a bootloader other than grub or sb-shim cannot read an
+ encrypted /boot, so its initramfs is on an unencrypted partition and
+ no key file is created, as for an unencrypted /boot. fstab and the
+ initramfs configuration modules then leave the key file out, and the
+ initramfs asks for the passphrase.
+ .
+ Without either key, or on BIOS systems, nothing changes.
+Author: Kel Modderman <kelvmod@gmail.com>
+Forwarded: not-yet
+Last-Update: 2026-11-29
+---
+diff --git a/src/modules/luksbootkeyfile/LuksBootKeyFileJob.cpp b/src/modules/luksbootkeyfile/LuksBootKeyFileJob.cpp
+index 620957d27..a59490770 100644
+--- a/src/modules/luksbootkeyfile/LuksBootKeyFileJob.cpp
++++ b/src/modules/luksbootkeyfile/LuksBootKeyFileJob.cpp
+@@ -238,6 +238,27 @@ hasUnencryptedSeparateBoot()
+         { return hasMountPoint( partition, QStringLiteral( "/boot" ) ) && !isEncrypted( partition ); } );
+ }
+ 
++/** @brief Checks if the EFI bootloader keeps the initramfs on the ESP
++ *
++ * Only GRUB (also behind shim) unlocks LUKS and reads the initramfs from
++ * an encrypted /boot. GS[@p efiBootLoaderVar], if set, overrides
++ * @p efiBootLoader, as in the bootloader module; with neither, it is GRUB.
++ */
++STATICTEST bool
++hasInitramfsOnEfiSystemPartition( const QString& efiBootLoader, const QString& efiBootLoaderVar )
++{
++    const auto* gs = Calamares::JobQueue::instanceGlobalStorage();
++    if ( gs->value( QStringLiteral( "firmwareType" ) ).toString() != QStringLiteral( "efi" ) )
++    {
++        return false;
++    }
++
++    const QString bootLoader = !efiBootLoaderVar.isEmpty() && gs->contains( efiBootLoaderVar )
++        ? gs->value( efiBootLoaderVar ).toString()
++        : efiBootLoader;
++    return !bootLoader.isEmpty() && bootLoader != QStringLiteral( "grub" ) && bootLoader != QStringLiteral( "sb-shim" );
++}
++
+ Calamares::JobResult
+ LuksBootKeyFileJob::exec()
+ {
+@@ -290,6 +311,13 @@ LuksBootKeyFileJob::exec()
+         return Calamares::JobResult::ok();
+     }
+ 
++    if ( hasInitramfsOnEfiSystemPartition( m_efiBootLoader, m_efiBootLoaderVar ) )
++    {
++        // initramfs is on the unencrypted ESP, keyfile must not be used.
++        cDebug() << Logger::SubEntry << "initramfs is on the EFI system partition, skipping keyfile creation.";
++        return Calamares::JobResult::ok();
++    }
++
+     if ( s.devices.first().passphrase.isEmpty() )
+     {
+         cDebug() << Logger::SubEntry << "No root passphrase.";
+@@ -338,6 +366,9 @@ LuksBootKeyFileJob::setConfigurationMap( const QVariantMap& configurationMap )
+         }
+         return value.toLower();
+     }( Calamares::getString( configurationMap, QStringLiteral( "luks2Hash" ), QString() ) );
++
++    m_efiBootLoader = Calamares::getString( configurationMap, QStringLiteral( "efiBootLoader" ) );
++    m_efiBootLoaderVar = Calamares::getString( configurationMap, QStringLiteral( "efiBootLoaderVar" ) );
+ }
+ 
+ CALAMARES_PLUGIN_FACTORY_DEFINITION( LuksBootKeyFileJobFactory, registerPlugin< LuksBootKeyFileJob >(); )
+diff --git a/src/modules/luksbootkeyfile/LuksBootKeyFileJob.h b/src/modules/luksbootkeyfile/LuksBootKeyFileJob.h
+index 05288a152..aa67eff4b 100644
+--- a/src/modules/luksbootkeyfile/LuksBootKeyFileJob.h
++++ b/src/modules/luksbootkeyfile/LuksBootKeyFileJob.h
+@@ -35,6 +35,8 @@ public:
+ 
+ private:
+     QString m_luks2Hash;
++    QString m_efiBootLoader;
++    QString m_efiBootLoaderVar;
+ };
+ 
+ CALAMARES_PLUGIN_FACTORY_DECLARATION( LuksBootKeyFileJobFactory )
+diff --git a/src/modules/luksbootkeyfile/Tests.cpp b/src/modules/luksbootkeyfile/Tests.cpp
+index 07eacd8a9..33e3e2019 100644
+--- a/src/modules/luksbootkeyfile/Tests.cpp
++++ b/src/modules/luksbootkeyfile/Tests.cpp
+@@ -27,6 +27,8 @@ STATICTEST bool hasUnencryptedSeparateBoot();
+ 
+ STATICTEST bool hasEncryptedRoot();
+ 
++STATICTEST bool hasInitramfsOnEfiSystemPartition( const QString& efiBootLoader, const QString& efiBootLoaderVar );
++
+ class LuksBootKeyFileTests : public QObject
+ {
+     Q_OBJECT
+@@ -40,6 +42,7 @@ private Q_SLOTS:
+     void testMountPoint();
+     void testIsEncrypted();
+     void testAnyPartition();
++    void testInitramfsOnEfiSystemPartition();
+ };
+ 
+ void
+@@ -161,6 +164,39 @@ LuksBootKeyFileTests::testAnyPartition()
+     QVERIFY( hasUnencryptedSeparateBoot() );
+ }
+ 
++void
++LuksBootKeyFileTests::testInitramfsOnEfiSystemPartition()
++{
++    auto* gs = Calamares::JobQueue::instanceGlobalStorage();
++    QVERIFY( gs );
++
++    const QString firmwareKey = QStringLiteral( "firmwareType" );
++    const QString var = QStringLiteral( "packagechooser_bootloader" );
++    const QString grub = QStringLiteral( "grub" );
++    const QString sdboot = QStringLiteral( "systemd-boot" );
++
++    // Not EFI, so it is GRUB anyway
++    QVERIFY( !hasInitramfsOnEfiSystemPartition( sdboot, QString() ) );
++    gs->insert( firmwareKey, QStringLiteral( "bios" ) );
++    QVERIFY( !hasInitramfsOnEfiSystemPartition( sdboot, QString() ) );
++
++    gs->insert( firmwareKey, QStringLiteral( "efi" ) );
++    QVERIFY( !hasInitramfsOnEfiSystemPartition( QString(), QString() ) );  // Unknown
++    QVERIFY( !hasInitramfsOnEfiSystemPartition( grub, QString() ) );
++    QVERIFY( !hasInitramfsOnEfiSystemPartition( QStringLiteral( "sb-shim" ), QString() ) );
++    QVERIFY( hasInitramfsOnEfiSystemPartition( sdboot, QString() ) );
++    QVERIFY( hasInitramfsOnEfiSystemPartition( QStringLiteral( "refind" ), QString() ) );
++
++    // The GS variable overrides, once it is set
++    QVERIFY( hasInitramfsOnEfiSystemPartition( sdboot, var ) );
++    QVERIFY( !hasInitramfsOnEfiSystemPartition( QString(), var ) );
++    gs->insert( var, grub );
++    QVERIFY( !hasInitramfsOnEfiSystemPartition( sdboot, var ) );
++    gs->insert( var, sdboot );
++    QVERIFY( hasInitramfsOnEfiSystemPartition( grub, var ) );
++    QVERIFY( hasInitramfsOnEfiSystemPartition( QString(), var ) );
++}
++
+ QTEST_GUILESS_MAIN( LuksBootKeyFileTests )
+ 
+ #include "utils/moc-warnings.h"
+diff --git a/src/modules/luksbootkeyfile/luksbootkeyfile.conf b/src/modules/luksbootkeyfile/luksbootkeyfile.conf
+index 477d0e30e..c291102ef 100644
+--- a/src/modules/luksbootkeyfile/luksbootkeyfile.conf
++++ b/src/modules/luksbootkeyfile/luksbootkeyfile.conf
+@@ -12,3 +12,20 @@
+ #
+ # When not set (or explicitly set to "default"), the cryptsetup default is used
+ luks2Hash: default
++
++# The key file goes into the initramfs, so that it unlocks the LUKS
++# devices without asking again for the passphrase that GRUB asked for.
++# That is only safe while the initramfs is stored encrypted, so no key
++# file is created when /boot is an unencrypted partition.
++#
++# EFI bootloaders other than GRUB (and sb-shim), such as systemd-boot,
++# cannot unlock LUKS: they keep the kernel and initramfs on the
++# unencrypted EFI system partition, wherever /boot is. Set these to the
++# same values as in bootloader.conf so that no key file is created for
++# those either. When neither is set, the key file is created as for GRUB.
++#
++# A variable from global storage which overrides the value of efiBootLoader
++#efiBootLoaderVar: "packagechooser_bootloader"
++
++# The bootloader for EFI installations, as in bootloader.conf
++#efiBootLoader: "systemd-boot"
+diff --git a/src/modules/luksbootkeyfile/luksbootkeyfile.schema.yaml b/src/modules/luksbootkeyfile/luksbootkeyfile.schema.yaml
+index 71d26eac3..d77d0cfc0 100644
+--- a/src/modules/luksbootkeyfile/luksbootkeyfile.schema.yaml
++++ b/src/modules/luksbootkeyfile/luksbootkeyfile.schema.yaml
+@@ -7,3 +7,5 @@ additionalProperties: false
+ type: object
+ properties:
+     luks2Hash: { type: string, enum: [ pbkdf2, argon2i, argon2id, default ] }
++    efiBootLoaderVar: { type: string }
++    efiBootLoader: { type: string }

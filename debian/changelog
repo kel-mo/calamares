@@ -22,6 +22,15 @@ calamares (3.4.3-2) unstable; urgency=medium
 
  -- Sandro Knauß <hefee@debian.org>  Tue, 08 Dec 2026 19:32:18 +0100
 
+calamares (3.4.3-1.1) unstable; urgency=medium
+
+  * Non-maintainer upload.
+  * Skip the LUKS key file when the initramfs is on the EFI system
+    partition, as on systemd-boot installs, where anyone holding the
+    disk could read it. Two patches, proposed upstream.
+
+ -- Kel Modderman <kelvmod@gmail.com>  Sun, 29 Nov 2026 13:57:54 +1000
+
 calamares (3.4.3-1) unstable; urgency=medium
 
   [ Nicholas D Steeves ]
