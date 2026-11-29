@@ -22,6 +22,15 @@ calamares (3.4.3-2) unstable; urgency=medium
 
  -- Sandro Knauß <hefee@debian.org>  Tue, 08 Dec 2026 19:32:18 +0100
 
+calamares (3.4.3-1.2) unstable; urgency=medium
+
+  * Non-maintainer upload.
+  * Leave the key file out of the OpenRC dmcrypt config when there is
+    none.
+  * Run the tests of the patched modules at build time.
+
+ -- Kel Modderman <kelvmod@gmail.com>  Sun, 29 Nov 2026 14:40:52 +1000
+
 calamares (3.4.3-1.1) unstable; urgency=medium
 
   * Non-maintainer upload.
