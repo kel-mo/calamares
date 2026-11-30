@@ -1,0 +1,515 @@
+Description: Enrol a TPM2 token with a PIN
+ A new job module for each partition marked luksTpm2: systemd-cryptenroll
+ in the target adds a TPM2 token with the PIN beside the passphrase, with
+ both secrets in its environment (Runner::addEnvironment) and never on
+ its command line, then cryptsetup luksDump --dump-json-metadata confirms
+ a systemd-tpm2 token in the LUKS2 header. luksTpm2Pin is removed from
+ global storage first, whether or not a token is enrolled. tpm2Pcrs is
+ always passed, empty binding none. Both commands run with a timeout.
+ .
+ A failed enrolment takes tpm2-device=auto back out of crypttab, keeping
+ the line's layout, and only warns, as the passphrase still unlocks,
+ unless tpm2Required is set. A key file from luksbootkeyfile means the
+ bootloader unlocks LUKS itself: then no token is enrolled, the option
+ comes back out, and that is not a failure.
+ .
+ Put it after luksbootkeyfile and fstab, and before the initramfs module.
+ .
+Author: Kel Modderman <kelvmod@gmail.com>
+Forwarded: not-yet
+Last-Update: 2026-11-30
+---
+diff --git a/src/modules/lukstpm2/CMakeLists.txt b/src/modules/lukstpm2/CMakeLists.txt
+new file mode 100644
+index 000000000..c84cbcc01
+--- /dev/null
++++ b/src/modules/lukstpm2/CMakeLists.txt
+@@ -0,0 +1,14 @@
++# === This file is part of Calamares - <https://calamares.io> ===
++#
++#   SPDX-FileCopyrightText: 2026 Kel Modderman <kelvmod@gmail.com>
++#   SPDX-License-Identifier: BSD-2-Clause
++#
++calamares_add_plugin(lukstpm2
++    TYPE job
++    EXPORT_MACRO PLUGINDLLEXPORT_PRO
++    SOURCES
++        LuksTpm2Job.cpp
++    SHARED_LIB
++)
++
++calamares_add_test(lukstpm2test SOURCES Tests.cpp LuksTpm2Job.cpp)
+diff --git a/src/modules/lukstpm2/LuksTpm2Job.cpp b/src/modules/lukstpm2/LuksTpm2Job.cpp
+new file mode 100644
+index 000000000..05bc28abc
+--- /dev/null
++++ b/src/modules/lukstpm2/LuksTpm2Job.cpp
+@@ -0,0 +1,245 @@
++/* === This file is part of Calamares - <https://calamares.io> ===
++ *
++ *   SPDX-FileCopyrightText: 2026 Kel Modderman <kelvmod@gmail.com>
++ *   SPDX-License-Identifier: GPL-3.0-or-later
++ *
++ *   Calamares is Free Software: see the License-Identifier above.
++ *
++ */
++
++#include "LuksTpm2Job.h"
++
++#include "GlobalStorage.h"
++#include "JobQueue.h"
++#include "utils/Logger.h"
++#include "utils/Runner.h"
++#include "utils/String.h"
++#include "utils/System.h"
++#include "utils/Variant.h"
++
++#include <QFile>
++#include <QJsonDocument>
++#include <QJsonObject>
++#include <QRegularExpression>
++
++LuksTpm2Job::LuksTpm2Job( QObject* parent )
++    : Calamares::CppJob( parent )
++{
++}
++
++LuksTpm2Job::~LuksTpm2Job() {}
++
++QString
++LuksTpm2Job::prettyName() const
++{
++    return tr( "Setting up unlocking with the TPM and a PIN…", "@status" );
++}
++
++/** @brief The systemd-cryptenroll command for a TPM2 token with a PIN on @p device
++ *
++ * The passphrase and PIN are not in it: they go in the environment, which
++ * is not logged.
++ */
++STATICTEST QStringList
++enrolCommand( const QString& device, const QString& pcrs )
++{
++    return { QStringLiteral( "systemd-cryptenroll" ),
++             QStringLiteral( "--tpm2-device=auto" ),
++             QStringLiteral( "--tpm2-with-pin=yes" ),
++             QStringLiteral( "--tpm2-pcrs=" ) + pcrs,
++             device };
++}
++
++/** @brief @p crypttab with tpm2-device=auto taken out of @p mapperName's line
++ *
++ * For a token that could not be enrolled, so the initramfs does not wait
++ * for it. Only the options field changes; the line keeps its spacing.
++ */
++STATICTEST QString
++dropTpm2Option( const QString& crypttab, const QString& mapperName )
++{
++    // name, then the whitespace before the options and the options
++    static const QRegularExpression entry( QStringLiteral( "^\\s*(\\S+)\\s+\\S+\\s+\\S+(\\s+)(\\S+)" ) );
++    QStringList lines;
++    for ( const QString& line : crypttab.split( '\n' ) )
++    {
++        const auto m = entry.match( line );
++        if ( !m.hasMatch() || m.captured( 1 ).startsWith( '#' ) || m.captured( 1 ) != mapperName )
++        {
++            lines << line;
++            continue;
++        }
++        QStringList options = m.captured( 3 ).split( ',', Qt::SkipEmptyParts );
++        options.removeAll( QStringLiteral( "tpm2-device=auto" ) );
++        QString edited = line;
++        if ( options.isEmpty() )
++        {
++            edited.remove( m.capturedStart( 2 ), m.capturedEnd( 3 ) - m.capturedStart( 2 ) );
++        }
++        else
++        {
++            edited.replace( m.capturedStart( 3 ), m.capturedLength( 3 ), options.join( ',' ) );
++        }
++        lines << edited;
++    }
++    return lines.join( '\n' );
++}
++
++/** @brief Does the LUKS2 header in @p dump have a systemd-tpm2 token?
++ *
++ * @p dump is cryptsetup luksDump --dump-json-metadata output; the Runner
++ * merges stderr in, so the JSON is taken from the first to the last brace.
++ */
++STATICTEST bool
++hasTpm2Token( const QString& dump )
++{
++    const int first = dump.indexOf( '{' );
++    const int last = dump.lastIndexOf( '}' );
++    if ( first < 0 || last < first )
++    {
++        return false;
++    }
++    const QJsonObject tokens = QJsonDocument::fromJson( dump.mid( first, last - first + 1 ).toUtf8() )
++                                   .object()
++                                   .value( QStringLiteral( "tokens" ) )
++                                   .toObject();
++    for ( auto it = tokens.constBegin(); it != tokens.constEnd(); ++it )
++    {
++        if ( it.value().toObject().value( QStringLiteral( "type" ) ).toString() == QStringLiteral( "systemd-tpm2" ) )
++        {
++            return true;
++        }
++    }
++    return false;
++}
++
++static Calamares::Utils::RunLocation
++targetLocation()
++{
++    auto* system = Calamares::System::instance();
++    return ( system && !system->doChroot() ) ? Calamares::Utils::RunLocation::RunInHost
++                                             : Calamares::Utils::RunLocation::RunInTarget;
++}
++
++QString
++LuksTpm2Job::enrol( const QString& device, const QString& passphrase, const QString& pin ) const
++{
++    if ( device.isEmpty() || passphrase.isEmpty() || pin.isEmpty() )
++    {
++        return QStringLiteral( "no device, passphrase or PIN" );
++    }
++
++    Calamares::Utils::Runner enrolment( enrolCommand( device, m_pcrs ) );
++    enrolment.setLocation( targetLocation() )
++        .setTimeout( std::chrono::seconds( 120 ) )
++        .addEnvironment( QStringLiteral( "PASSWORD" ), passphrase )
++        .addEnvironment( QStringLiteral( "NEWPIN" ), pin );
++    const auto r = enrolment.run();
++    if ( r.getExitCode() != 0 )
++    {
++        return QStringLiteral( "systemd-cryptenroll exited %1: %2" ).arg( r.getExitCode() ).arg( r.getOutput() );
++    }
++
++    Calamares::Utils::Runner dump( { QStringLiteral( "cryptsetup" ),
++                                     QStringLiteral( "luksDump" ),
++                                     QStringLiteral( "--dump-json-metadata" ),
++                                     device } );
++    dump.setLocation( targetLocation() ).setTimeout( std::chrono::seconds( 30 ) );
++    if ( !hasTpm2Token( dump.run().getOutput() ) )
++    {
++        return QStringLiteral( "no systemd-tpm2 token after enrolling" );
++    }
++    return QString();
++}
++
++Calamares::JobResult
++LuksTpm2Job::exec()
++{
++    auto* gs = Calamares::JobQueue::instanceGlobalStorage();
++    if ( !gs )
++    {
++        return Calamares::JobResult::internalError(
++            "LuksTpm2", "No GlobalStorage defined.", Calamares::JobResult::InvalidConfiguration );
++    }
++
++    const QString pin = Calamares::String::obscure( gs->value( QStringLiteral( "luksTpm2Pin" ) ).toString() );
++    // nothing after this job needs the PIN, whether or not it is used
++    gs->remove( QStringLiteral( "luksTpm2Pin" ) );
++
++    QVariantList wanted;
++    const QVariantList partitions = gs->value( QStringLiteral( "partitions" ) ).toList();
++    for ( const QVariant& partition : partitions )
++    {
++        if ( partition.toMap().value( QStringLiteral( "luksTpm2" ) ).toBool() )
++        {
++            wanted.append( partition );
++        }
++    }
++    if ( wanted.isEmpty() )
++    {
++        cDebug() << "No partition asks for a TPM2 token.";
++        return Calamares::JobResult::ok();
++    }
++
++    const QString root = gs->value( QStringLiteral( "rootMountPoint" ) ).toString();
++    const QString crypttabPath = root + QStringLiteral( "/etc/crypttab" );
++    // luksbootkeyfile decides at exec time: a key file means the bootloader
++    // (GRUB) unlocks LUKS itself, as when it was chosen after the partition page
++    const bool keyfile = QFile::exists( root + QStringLiteral( "/crypto_keyfile.bin" ) );
++    QStringList failed;
++    for ( const QVariant& partition : std::as_const( wanted ) )
++    {
++        const QVariantMap map = partition.toMap();
++        const QString device = map.value( QStringLiteral( "device" ) ).toString();
++        if ( keyfile )
++        {
++            // a deliberate skip, not a failure: tpm2Required does not apply
++            cWarning() << "No TPM2 token for" << device
++                       << "- the bootloader unlocks LUKS itself (there is a key file).";
++        }
++        else
++        {
++            const QString why = enrol( device, map.value( QStringLiteral( "luksPassphrase" ) ).toString(), pin );
++            if ( why.isEmpty() )
++            {
++                cDebug() << "TPM2 token with a PIN enrolled for" << device;
++                continue;
++            }
++            cWarning() << "TPM2 token for" << device << "failed:" << why;
++            failed << device;
++        }
++
++        QFile crypttab( crypttabPath );
++        if ( !crypttab.open( QIODevice::ReadOnly | QIODevice::Text ) )
++        {
++            cWarning() << "Could not read" << crypttabPath << "to take tpm2-device=auto out.";
++            continue;
++        }
++        const QString text = QString::fromUtf8( crypttab.readAll() );
++        crypttab.close();
++        const QByteArray edited
++            = dropTpm2Option( text, map.value( QStringLiteral( "luksMapperName" ) ).toString() ).toUtf8();
++        if ( !crypttab.open( QIODevice::WriteOnly | QIODevice::Text | QIODevice::Truncate )
++             || crypttab.write( edited ) != edited.size() )
++        {
++            cWarning() << "Could not write" << crypttabPath << "to take tpm2-device=auto out.";
++        }
++    }
++
++    if ( !failed.isEmpty() && m_required )
++    {
++        return Calamares::JobResult::error(
++            tr( "Unlocking with the TPM could not be set up", "@error" ),
++            tr( "No TPM2 token could be enrolled for %1.", "@info" ).arg( failed.join( QStringLiteral( ", " ) ) ) );
++    }
++    return Calamares::JobResult::ok();
++}
++
++void
++LuksTpm2Job::setConfigurationMap( const QVariantMap& configurationMap )
++{
++    m_pcrs = Calamares::getString( configurationMap, QStringLiteral( "tpm2Pcrs" ) );
++    m_required = Calamares::getBool( configurationMap, QStringLiteral( "tpm2Required" ), false );
++}
++
++CALAMARES_PLUGIN_FACTORY_DEFINITION( LuksTpm2JobFactory, registerPlugin< LuksTpm2Job >(); )
+diff --git a/src/modules/lukstpm2/LuksTpm2Job.h b/src/modules/lukstpm2/LuksTpm2Job.h
+new file mode 100644
+index 000000000..94019123e
+--- /dev/null
++++ b/src/modules/lukstpm2/LuksTpm2Job.h
+@@ -0,0 +1,49 @@
++/* === This file is part of Calamares - <https://calamares.io> ===
++ *
++ *   SPDX-FileCopyrightText: 2026 Kel Modderman <kelvmod@gmail.com>
++ *   SPDX-License-Identifier: GPL-3.0-or-later
++ *
++ *   Calamares is Free Software: see the License-Identifier above.
++ *
++ */
++
++#ifndef LUKSTPM2JOB_H
++#define LUKSTPM2JOB_H
++
++#include "CppJob.h"
++#include "DllMacro.h"
++#include "utils/PluginFactory.h"
++
++#include <QObject>
++#include <QVariantMap>
++
++/** @brief Enrols a TPM2 token with a PIN for each partition marked luksTpm2
++ *
++ * The partition module marks the root when the user asks for "Unlock with
++ * the TPM and a PIN" and stores the PIN in global storage; this job runs
++ * systemd-cryptenroll in the target to add the token beside the passphrase.
++ */
++class PLUGINDLLEXPORT LuksTpm2Job : public Calamares::CppJob
++{
++    Q_OBJECT
++
++public:
++    explicit LuksTpm2Job( QObject* parent = nullptr );
++    ~LuksTpm2Job() override;
++
++    QString prettyName() const override;
++
++    Calamares::JobResult exec() override;
++
++    void setConfigurationMap( const QVariantMap& configurationMap ) override;
++
++private:
++    QString enrol( const QString& device, const QString& passphrase, const QString& pin ) const;
++
++    QString m_pcrs;
++    bool m_required = false;
++};
++
++CALAMARES_PLUGIN_FACTORY_DECLARATION( LuksTpm2JobFactory )
++
++#endif  // LUKSTPM2JOB_H
+diff --git a/src/modules/lukstpm2/Tests.cpp b/src/modules/lukstpm2/Tests.cpp
+new file mode 100644
+index 000000000..e09daf844
+--- /dev/null
++++ b/src/modules/lukstpm2/Tests.cpp
+@@ -0,0 +1,112 @@
++/* === This file is part of Calamares - <https://calamares.io> ===
++ *
++ *   SPDX-FileCopyrightText: 2026 Kel Modderman <kelvmod@gmail.com>
++ *   SPDX-License-Identifier: GPL-3.0-or-later
++ *
++ *   Calamares is Free Software: see the License-Identifier above.
++ *
++ */
++
++#include "utils/Logger.h"
++
++#include <QtTest/QtTest>
++
++#undef STATICTEST
++#define STATICTEST extern
++
++// Implementation details
++STATICTEST QStringList enrolCommand( const QString& device, const QString& pcrs );
++STATICTEST QString dropTpm2Option( const QString& crypttab, const QString& mapperName );
++STATICTEST bool hasTpm2Token( const QString& dump );
++
++class LuksTpm2Tests : public QObject
++{
++    Q_OBJECT
++public:
++    LuksTpm2Tests() {}
++    ~LuksTpm2Tests() override {}
++
++private Q_SLOTS:
++    void initTestCase();
++
++    void testEnrolCommand();
++    void testDropTpm2Option_data();
++    void testDropTpm2Option();
++    void testHasTpm2Token_data();
++    void testHasTpm2Token();
++};
++
++void
++LuksTpm2Tests::initTestCase()
++{
++    Logger::setupLogLevel( Logger::LOGDEBUG );
++}
++
++void
++LuksTpm2Tests::testEnrolCommand()
++{
++    const QString device = QStringLiteral( "/dev/nvme0n1p2" );
++    QCOMPARE(
++        enrolCommand( device, QString() ),
++        QStringList( { "systemd-cryptenroll", "--tpm2-device=auto", "--tpm2-with-pin=yes", "--tpm2-pcrs=", device } ) );
++    QCOMPARE( enrolCommand( device, QStringLiteral( "7" ) ).at( 3 ), QStringLiteral( "--tpm2-pcrs=7" ) );
++}
++
++void
++LuksTpm2Tests::testDropTpm2Option_data()
++{
++    QTest::addColumn< QString >( "crypttab" );
++    QTest::addColumn< QString >( "expected" );
++
++    const QString header = QStringLiteral( "# <name> <device> <password> <options>" );
++    QTest::newRow( "with luks" ) << header + "\nluks-root UUID=abc none luks,tpm2-device=auto\n"
++                                 << header + "\nluks-root UUID=abc none luks\n";
++    QTest::newRow( "aligned" ) << QStringLiteral( "luks-root  UUID=abc     none  luks,tpm2-device=auto,discard" )
++                               << QStringLiteral( "luks-root  UUID=abc     none  luks,discard" );
++    QTest::newRow( "only option" ) << QStringLiteral( "luks-root UUID=abc none\ttpm2-device=auto" )
++                                   << QStringLiteral( "luks-root UUID=abc none" );
++    QTest::newRow( "other volume" ) << QStringLiteral( "luks-home UUID=def none luks,tpm2-device=auto" )
++                                    << QStringLiteral( "luks-home UUID=def none luks,tpm2-device=auto" );
++    QTest::newRow( "comment" ) << QStringLiteral( "#luks-root UUID=abc none luks,tpm2-device=auto" )
++                               << QStringLiteral( "#luks-root UUID=abc none luks,tpm2-device=auto" );
++}
++
++void
++LuksTpm2Tests::testDropTpm2Option()
++{
++    QFETCH( QString, crypttab );
++    QFETCH( QString, expected );
++
++    QCOMPARE( dropTpm2Option( crypttab, QStringLiteral( "luks-root" ) ), expected );
++}
++
++void
++LuksTpm2Tests::testHasTpm2Token_data()
++{
++    QTest::addColumn< QString >( "dump" );
++    QTest::addColumn< bool >( "found" );
++
++    const QString tpm2 = QStringLiteral( R"({"keyslots":{"0":{"type":"luks2"},"1":{"type":"luks2"}},)"
++        R"("tokens":{"0":{"type":"systemd-tpm2","keyslots":["1"]}},"config":{}})" );
++    QTest::newRow( "tpm2" ) << tpm2 << true;
++    QTest::newRow( "stderr first" ) << QStringLiteral( "WARNING: something\n" ) + tpm2 << true;
++    QTest::newRow( "no tokens" ) << QStringLiteral( R"({"keyslots":{"0":{"type":"luks2"}},"tokens":{}})" ) << false;
++    QTest::newRow( "fido2" ) << QStringLiteral( R"({"tokens":{"0":{"type":"systemd-fido2"}}})" ) << false;
++    QTest::newRow( "garbage" ) << QStringLiteral( "Device /dev/x is not a valid LUKS device." ) << false;
++    QTest::newRow( "empty" ) << QString() << false;
++}
++
++void
++LuksTpm2Tests::testHasTpm2Token()
++{
++    QFETCH( QString, dump );
++    QFETCH( bool, found );
++
++    QCOMPARE( hasTpm2Token( dump ), found );
++}
++
++QTEST_GUILESS_MAIN( LuksTpm2Tests )
++
++#include "utils/moc-warnings.h"
++
++#include "Tests.moc"
+diff --git a/src/modules/lukstpm2/lukstpm2.conf b/src/modules/lukstpm2/lukstpm2.conf
+new file mode 100644
+index 000000000..352254823
+--- /dev/null
++++ b/src/modules/lukstpm2/lukstpm2.conf
+@@ -0,0 +1,28 @@
++# SPDX-FileCopyrightText: no
++# SPDX-License-Identifier: CC0-1.0
++#
++# Enrols a TPM2 token with a PIN in the LUKS2 header of each encrypted
++# partition the partition module marked for it ("Unlock with the TPM and a
++# PIN", see tpm2Unlock in partition.conf), beside its passphrase. Put it in
++# the exec sequence after luksbootkeyfile (a key file it made means the
++# bootloader unlocks LUKS itself, and then no token is enrolled) and after
++# fstab, which writes tpm2-device=auto into the crypttab line, and before
++# the initramfs module (dracut), so the first initramfs can unlock with
++# the token.
++#
++# The target needs systemd-cryptenroll and the tss2 libraries; the job runs
++# systemd-cryptenroll in the target with the passphrase and PIN in its
++# environment, never on its command line.
++---
++# PCRs to bind the token to, as for systemd-cryptenroll --tpm2-pcrs.
++# Empty binds none, and the PIN is the protection. Bind at install time
++# only what the installed system measures the same: 7 (the Secure Boot
++# state) at most. Other PCRs measure the live boot, so the installed
++# system would not unlock with the token.
++tpm2Pcrs: ""
++
++# When enrolment fails the passphrase still unlocks, so by default the job
++# only warns and takes tpm2-device=auto back out of crypttab. Set this to
++# fail the installation instead. Skipping because of a key file is not a
++# failure.
++tpm2Required: false
+diff --git a/src/modules/lukstpm2/lukstpm2.schema.yaml b/src/modules/lukstpm2/lukstpm2.schema.yaml
+new file mode 100644
+index 000000000..624e842ef
+--- /dev/null
++++ b/src/modules/lukstpm2/lukstpm2.schema.yaml
+@@ -0,0 +1,10 @@
++# SPDX-FileCopyrightText: 2026 Kel Modderman <kelvmod@gmail.com>
++# SPDX-License-Identifier: GPL-3.0-or-later
++---
++$schema: https://json-schema.org/schema#
++$id: https://calamares.io/schemas/lukstpm2
++additionalProperties: false
++type: object
++properties:
++    tpm2Pcrs: { type: string }
++    tpm2Required: { type: boolean, default: false }

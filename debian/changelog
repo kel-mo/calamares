@@ -22,6 +22,16 @@ calamares (3.4.3-2) unstable; urgency=medium
 
  -- Sandro Knauß <hefee@debian.org>  Tue, 08 Dec 2026 19:32:18 +0100
 
+calamares (3.4.3-1.3) unstable; urgency=medium
+
+  * Non-maintainer upload.
+  * Offer unlocking the root with the TPM and a PIN, off unless
+    partition.conf sets tpm2Unlock; for upstream, not yet proposed.
+  * Run the tests of the partition, fstab and lukstpm2 modules and of
+    libcalamares' utilities at build time.
+
+ -- Kel Modderman <kelvmod@gmail.com>  Mon, 30 Nov 2026 18:48:26 +1000
+
 calamares (3.4.3-1.2) unstable; urgency=medium
 
   * Non-maintainer upload.
