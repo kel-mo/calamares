@@ -1,0 +1,38 @@
+Description: Say on the summary that the root is encrypted, and how
+ The summary listed a LUKS-encrypted root as a plain system partition;
+ the LUKS label under the "After" bar was the only sign. It now adds that
+ the system partition is encrypted and, with luksTpm2, that it is
+ unlocked at boot with the TPM and a PIN. A root encrypted another way,
+ ZFS native encryption or a logical volume on an encrypted PV, gets no
+ such line.
+ .
+Author: Kel Modderman <kelvmod@gmail.com>
+Forwarded: not-yet
+Last-Update: 2026-12-01
+---
+diff --git a/src/modules/partition/jobs/FillGlobalStorageJob.cpp b/src/modules/partition/jobs/FillGlobalStorageJob.cpp
+index cf0955341..7f39d5a9a 100644
+--- a/src/modules/partition/jobs/FillGlobalStorageJob.cpp
++++ b/src/modules/partition/jobs/FillGlobalStorageJob.cpp
+@@ -295,6 +295,21 @@ FillGlobalStorageJob::prettyDescription() const
+                     }
+                 }
+             }
++            // the summary otherwise never says the root is LUKS-encrypted
++            if ( mountPoint == QStringLiteral( "/" ) && partitionMap.contains( QStringLiteral( "luksMapperName" ) ) )
++            {
++                if ( partitionMap.value( QStringLiteral( "luksTpm2" ) ).toBool() )
++                {
++                    //: "TPM and a PIN" as in the checkbox "Unlock with the TPM and a PIN"
++                    lines.append( tr( "The system partition is <strong>encrypted</strong>, and unlocked at boot "
++                                      "with the <strong>TPM and a PIN</strong>",
++                                      "@info" ) );
++                }
++                else
++                {
++                    lines.append( tr( "The system partition is <strong>encrypted</strong>", "@info" ) );
++                }
++            }
+         }
+     }
+ 

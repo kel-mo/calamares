@@ -5,3 +5,4 @@ partition-tpm2-unlock.patch
 fstab-tpm2-device.patch
 libcalamares-runner-environment.patch
 lukstpm2-module.patch
+partition-summary-encrypted.patch
