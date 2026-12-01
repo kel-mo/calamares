@@ -1,0 +1,163 @@
+Description: Unmount in reverse mount table order, so stacked mounts come off
+ UmountJob and ClearTempMountsJob sorted the mounts under the target by
+ mount point, deepest first. That fails when something mounts a mount
+ point a second time, on top of the first: with a separate /boot,
+ refind-install mounts /boot and /boot/efi again (Debian #1156015), the
+ first "umount -l .../boot/efi" takes the upper ESP, and the second one
+ reaches the upper /boot, where nothing is mounted, so the install fails
+ with "Could not unmount target system".
+ .
+ The mount table lists a mount after the one it is mounted on, unless it
+ was moved there later, and fromMtabFilteredByPrefix() keeps that order.
+ MtabInfo::unmountOrder() reverses it, so each mount comes off before
+ the one beneath it, stacked or not. A test feeds it a stacked /boot and
+ /boot/efi.
+ .
+Author: Kel Modderman <kelvmod@gmail.com>
+Forwarded: not-yet
+Last-Update: 2026-12-01
+---
+diff --git a/src/libcalamares/partition/Mount.cpp b/src/libcalamares/partition/Mount.cpp
+index 03b776f4b..1e9221de7 100644
+--- a/src/libcalamares/partition/Mount.cpp
++++ b/src/libcalamares/partition/Mount.cpp
+@@ -19,6 +19,8 @@
+ #include <QDir>
+ #include <QTemporaryDir>
+ 
++#include <algorithm>
++
+ namespace Calamares
+ {
+ namespace Partition
+@@ -155,5 +157,11 @@ MtabInfo::fromMtabFilteredByPrefix( const QString& mountPrefix, const QString& m
+     return l;
+ }
+ 
++void
++MtabInfo::unmountOrder( QList< MtabInfo >& mounts )
++{
++    std::reverse( mounts.begin(), mounts.end() );
++}
++
+ }  // namespace Partition
+ }  // namespace Calamares
+diff --git a/src/libcalamares/partition/Mount.h b/src/libcalamares/partition/Mount.h
+index 3781c4feb..1c1f03ece 100644
+--- a/src/libcalamares/partition/Mount.h
++++ b/src/libcalamares/partition/Mount.h
+@@ -104,6 +104,17 @@ struct DLLEXPORT MtabInfo
+     static bool deviceOrder( const MtabInfo& a, const MtabInfo& b ) { return a.device > b.device; }
+     /// @brief Predicate to sort MtabInfo objects by mount-point
+     static bool mountPointOrder( const MtabInfo& a, const MtabInfo& b ) { return a.mountPoint > b.mountPoint; }
++
++    /** @brief Puts entries from fromMtabFilteredByPrefix() in an order to unmount them
++     *
++     * fromMtabFilteredByPrefix() keeps the order of the mount table, where
++     * a mount is listed after the one it is mounted on, unless it was moved
++     * there later. Reversed, each mount comes off before the one beneath
++     * it, also when something mounted a mount point a second time, on top
++     * of the first. Sorting by mount point (see mountPointOrder()) gets
++     * that case wrong.
++     */
++    static void unmountOrder( QList< MtabInfo >& mounts );
+ };
+ 
+ }  // namespace Partition
+diff --git a/src/libcalamares/partition/Tests.cpp b/src/libcalamares/partition/Tests.cpp
+index 395f3d574..c7106b78e 100644
+--- a/src/libcalamares/partition/Tests.cpp
++++ b/src/libcalamares/partition/Tests.cpp
+@@ -9,12 +9,14 @@
+  */
+ 
+ #include "Global.h"
++#include "Mount.h"
+ #include "PartitionSize.h"
+ 
+ #include "GlobalStorage.h"
+ #include "utils/Logger.h"
+ 
+ #include <QObject>
++#include <QTemporaryFile>
+ #include <QtTest/QtTest>
+ 
+ using SizeUnit = Calamares::Partition::SizeUnit;
+@@ -41,6 +43,8 @@ private Q_SLOTS:
+     void testFilesystemGS();
+ 
+     void testAlignment();
++
++    void testUnmountOrder();
+ };
+ 
+ PartitionServiceTests::PartitionServiceTests() {}
+@@ -268,6 +272,42 @@ constexpr auto LOGICAL_SIZE = 512;
+     QCOMPARE( last % 8, 7 );
+ }
+ 
++void
++PartitionServiceTests::testUnmountOrder()
++{
++    using Calamares::Partition::MtabInfo;
++
++    // A separate /boot with the ESP beneath it, then both mounted again on
++    // top (as rEFInd's refind-install does), and a mount outside the target
++    QTemporaryFile mtab;
++    QVERIFY( mtab.open() );
++    mtab.write( "/dev/vda3 /tmp/calamares-root-t ext4 rw 0 0\n"
++                "/dev/vda2 /tmp/calamares-root-t/boot ext4 rw 0 0\n"
++                "/dev/vda1 /tmp/calamares-root-t/boot/efi vfat rw 0 0\n"
++                "proc /tmp/calamares-root-t/proc proc rw 0 0\n"
++                "/dev/vda2 /tmp/calamares-root-t/boot ext4 rw 0 0\n"
++                "/dev/vda1 /tmp/calamares-root-t/boot/efi vfat rw 0 0\n"
++                "/dev/sda1 /media/other ext4 rw 0 0\n" );
++    mtab.close();
++
++    auto mounts = MtabInfo::fromMtabFilteredByPrefix( QStringLiteral( "/tmp/calamares-root-t/" ), mtab.fileName() );
++    QCOMPARE( mounts.count(), 5 );
++    MtabInfo::unmountOrder( mounts );
++
++    // The upper /boot comes off before the lower /boot/efi it hides
++    const QStringList expected { "/dev/vda1 /tmp/calamares-root-t/boot/efi",
++                                 "/dev/vda2 /tmp/calamares-root-t/boot",
++                                 "proc /tmp/calamares-root-t/proc",
++                                 "/dev/vda1 /tmp/calamares-root-t/boot/efi",
++                                 "/dev/vda2 /tmp/calamares-root-t/boot" };
++    QStringList got;
++    for ( const auto& m : std::as_const( mounts ) )
++    {
++        got.append( m.device + ' ' + m.mountPoint );
++    }
++    QCOMPARE( got, expected );
++}
++
+ QTEST_GUILESS_MAIN( PartitionServiceTests )
+ 
+ #include "utils/moc-warnings.h"
+diff --git a/src/modules/partition/jobs/ClearTempMountsJob.cpp b/src/modules/partition/jobs/ClearTempMountsJob.cpp
+index f231983de..f0daea2c8 100644
+--- a/src/modules/partition/jobs/ClearTempMountsJob.cpp
++++ b/src/modules/partition/jobs/ClearTempMountsJob.cpp
+@@ -53,7 +53,7 @@ ClearTempMountsJob::exec()
+     {
+         return Calamares::JobResult::ok();
+     }
+-    std::sort( targetMounts.begin(), targetMounts.end(), MtabInfo::mountPointOrder );
++    MtabInfo::unmountOrder( targetMounts );
+ 
+     QStringList goodNews;
+     for ( const auto& m : std::as_const( targetMounts ) )
+diff --git a/src/modules/umount/UmountJob.cpp b/src/modules/umount/UmountJob.cpp
+index f899d8e27..034d9f3ae 100644
+--- a/src/modules/umount/UmountJob.cpp
++++ b/src/modules/umount/UmountJob.cpp
+@@ -60,7 +60,7 @@ unmountTargetMounts( const QString& rootMountPoint )
+ 
+     using MtabInfo = Calamares::Partition::MtabInfo;
+     auto targetMounts = MtabInfo::fromMtabFilteredByPrefix( targetMountPath );
+-    std::sort( targetMounts.begin(), targetMounts.end(), MtabInfo::mountPointOrder );
++    MtabInfo::unmountOrder( targetMounts );
+ 
+     cDebug() << "Read" << targetMounts.count() << "entries from" << targetMountPath;
+     for ( const auto& m : std::as_const( targetMounts ) )

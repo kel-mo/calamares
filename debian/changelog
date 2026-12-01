@@ -1,3 +1,12 @@
+calamares (3.4.3-1.5) unstable; urgency=medium
+
+  * Non-maintainer upload.
+  * Unmount the target in reverse mount table order, so a rEFInd install
+    with a separate /boot completes.
+  * Run the umount module's tests at build time.
+
+ -- Kel Modderman <kelvmod@gmail.com>  Tue, 01 Dec 2026 22:11:57 +1000
+
 calamares (3.4.3-1.4) unstable; urgency=medium
 
   * Non-maintainer upload.
