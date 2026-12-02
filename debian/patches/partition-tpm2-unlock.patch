@@ -1,22 +1,24 @@
-Description: Offer unlocking the root with the TPM and a PIN
+Description: Offer unlocking with the TPM and a PIN
  With tpm2Unlock in partition.conf, the encrypt widget offers "Unlock
  with the TPM and a PIN" below the passphrase for the guided choices
  (erase, replace, alongside), with a PIN and its confirmation. It is
  offered only for LUKS2, on EFI, with a TPM 2.0 present, not for ZFS, and
  when the EFI bootloader leaves unlocking to the initramfs: not grub or
  sb-shim, resolved from efiBootLoader and efiBootLoaderVar as in
- luksbootkeyfile.conf. The offer is resolved when a choice is applied and
- again when the page is activated, as the page is set up before a
- bootloader chooser has run. The passphrase stays required, as the way in
- when the TPM cannot unlock. The new partition.conf keys are tpm2Unlock,
+ luksbootkeyfile.conf. With more than one encrypted partition, it also
+ needs 1 GiB of RAM for each plus 2 GiB, the memory lukstpm2 stretches
+ the PIN with. The offer is resolved when a choice is applied and again
+ when the page is activated, as the page is set up before a bootloader
+ chooser has run. The passphrase stays required, as the way in when the
+ TPM cannot unlock. The new partition.conf keys are tpm2Unlock,
  tpm2PinMinLength, efiBootLoader and efiBootLoaderVar.
  .
  ChoicePage stores the choice as luksTpm2 in global storage and the PIN,
  obscured, as luksTpm2Pin, beside luksPassphrase; FillGlobalStorageJob
- sets luksTpm2 on the root's partition map for the fstab and lukstpm2
- modules. Leaving through manual partitioning drops both, so an abandoned
- choice does not reach a manual root. The offer and PIN rules are in
- core/Tpm2 with their own test.
+ sets luksTpm2 on each LUKS partition this install formats, for the fstab
+ and lukstpm2 modules. Leaving through manual partitioning drops both, so
+ an abandoned choice does not reach a manual root. The offer and PIN
+ rules are in core/Tpm2 with their own test.
  .
  ChoicePage now sets the encrypt widget's filesystem for every choice,
  not only when there is a filesystem combo, so its ZFS checks see the
@@ -25,7 +27,7 @@ Description: Offer unlocking the root with the TPM and a PIN
  .
 Author: Kel Modderman <kelvmod@gmail.com>
 Forwarded: not-yet
-Last-Update: 2026-11-30
+Last-Update: 2026-12-02
 ---
 diff --git a/src/modules/partition/CMakeLists.txt b/src/modules/partition/CMakeLists.txt
 index b5185bcea..7aaffa056 100644
@@ -40,10 +42,10 @@ index b5185bcea..7aaffa056 100644
              gui/ChoicePage.cpp
              gui/CreatePartitionDialog.cpp
 diff --git a/src/modules/partition/Config.cpp b/src/modules/partition/Config.cpp
-index b2f88789a..f30a9e116 100644
+index b2f88789a..d4b783df4 100644
 --- a/src/modules/partition/Config.cpp
 +++ b/src/modules/partition/Config.cpp
-@@ -10,6 +10,7 @@
+@@ -10,11 +10,13 @@
  #include "Config.h"
  
  #include "core/PartUtils.h"
@@ -51,24 +53,34 @@ index b2f88789a..f30a9e116 100644
  
  #include "GlobalStorage.h"
  #include "JobQueue.h"
-@@ -415,6 +416,16 @@ Config::fillConfigurationFSTypes( const QVariantMap& configurationMap )
+ #include "partition/PartitionSize.h"
+ #include "utils/Logger.h"
++#include "utils/System.h"
+ #include "utils/Variant.h"
+ 
+ Config::Config( QObject* parent )
+@@ -415,6 +417,20 @@ Config::fillConfigurationFSTypes( const QVariantMap& configurationMap )
      Q_EMIT replaceModeFilesystemChanged( m_replaceFileSystemChoice );
  }
  
 +bool
 +Config::isTpm2UnlockOffered() const
 +{
++    const bool choiceSwap
++        = m_installChoice == InstallChoice::Erase && ( m_swapChoice == SmallSwap || m_swapChoice == FullSwap );
 +    return Tpm2::isUnlockOffered( m_tpm2Unlock,
 +                                  m_luksFileSystemType == LuksGeneration::Luks2,
 +                                  PartUtils::isEfiSystem(),
 +                                  Tpm2::efiBootLoader( m_efiBootLoader, m_efiBootLoaderVar ),
-+                                  Tpm2::isTpm2Present() );
++                                  Tpm2::isTpm2Present(),
++                                  Tpm2::hasMemoryFor( Calamares::System::instance()->getTotalMemoryB().first,
++                                                      qMax( 1, m_layoutEncrypted ) + ( choiceSwap ? 1 : 0 ) ) );
 +}
 +
  void
  Config::setConfigurationMap( const QVariantMap& configurationMap )
  {
-@@ -446,6 +457,14 @@ Config::setConfigurationMap( const QVariantMap& configurationMap )
+@@ -446,6 +462,25 @@ Config::setConfigurationMap( const QVariantMap& configurationMap )
      m_allowManualPartitioning = Calamares::getBool( configurationMap, "allowManualPartitioning", true );
      m_preCheckEncryption = Calamares::getBool( configurationMap, "preCheckEncryption", false );
      m_showNotEncryptedBootMessage = Calamares::getBool( configurationMap, "showNotEncryptedBootMessage", true );
@@ -76,6 +88,17 @@ index b2f88789a..f30a9e116 100644
 +    m_tpm2PinMinLength = qMax( 1, int( Calamares::getInteger( configurationMap, "tpm2PinMinLength", 4 ) ) );
 +    m_efiBootLoader = Calamares::getString( configurationMap, "efiBootLoader" );
 +    m_efiBootLoaderVar = Calamares::getString( configurationMap, "efiBootLoaderVar" );
++    m_layoutEncrypted = 0;
++    for ( const auto& entry : configurationMap.value( QStringLiteral( "partitionLayout" ) ).toList() )
++    {
++        const auto map = entry.toMap();
++        FileSystem::Type type = FileSystem::Unknown;
++        PartUtils::canonicalFilesystemName( Calamares::getString( map, "filesystem" ), &type );
++        if ( type != FileSystem::Zfs && !Calamares::getBool( map, "noEncrypt", false ) )
++        {
++            ++m_layoutEncrypted;
++        }
++    }
 +    if ( m_tpm2Unlock && m_efiBootLoader.isEmpty() && m_efiBootLoaderVar.isEmpty() )
 +    {
 +        cWarning() << "tpm2Unlock is set without efiBootLoader or efiBootLoaderVar, so it is never offered.";
@@ -84,17 +107,18 @@ index b2f88789a..f30a9e116 100644
  
      {
 diff --git a/src/modules/partition/Config.h b/src/modules/partition/Config.h
-index d2dfec64d..7abf3f5a1 100644
+index d2dfec64d..6aa244820 100644
 --- a/src/modules/partition/Config.h
 +++ b/src/modules/partition/Config.h
-@@ -178,6 +178,15 @@ public:
+@@ -178,6 +178,16 @@ public:
      /// @brief If zfs encryption should be allowed
      bool allowZfsEncryption() const { return m_allowZfsEncryption; }
  
-+    /** @brief Is "Unlock with the TPM and a PIN" offered for an encrypted root?
++    /** @brief Is "Unlock with the TPM and a PIN" offered?
 +     *
-+     * Needs tpm2Unlock in the config, LUKS2, EFI, a TPM 2.0 and an EFI
-+     * bootloader that leaves unlocking to the initramfs.
++     * Needs tpm2Unlock in the config, LUKS2, EFI, a TPM 2.0, an EFI
++     * bootloader that leaves unlocking to the initramfs, and the memory
++     * to stretch the PIN for each encrypted partition.
 +     */
 +    bool isTpm2UnlockOffered() const;
 +    /// @brief The shortest PIN accepted for the TPM2 token
@@ -103,11 +127,12 @@ index d2dfec64d..7abf3f5a1 100644
      bool isLVMEnabled() const { return m_isLVMEnabled; }
  
      /** @brief A list of names that can follow /dev/mapper/ that must not be closed
-@@ -222,6 +231,10 @@ private:
+@@ -222,6 +232,11 @@ private:
      bool m_allowManualPartitioning = true;
      bool m_preCheckEncryption = false;
      bool m_showNotEncryptedBootMessage = true;
 +    bool m_tpm2Unlock = false;
++    int m_layoutEncrypted = 0;
 +    int m_tpm2PinMinLength = 4;
 +    QString m_efiBootLoader;
 +    QString m_efiBootLoaderVar;
@@ -147,10 +172,10 @@ index f19d90622..5a5e399c0 100644
      const QString startList = QStringLiteral( "<br/><br/><ul>" );
 diff --git a/src/modules/partition/core/Tpm2.cpp b/src/modules/partition/core/Tpm2.cpp
 new file mode 100644
-index 000000000..e0eaf0c83
+index 000000000..8c479385e
 --- /dev/null
 +++ b/src/modules/partition/core/Tpm2.cpp
-@@ -0,0 +1,67 @@
+@@ -0,0 +1,75 @@
 +/* === This file is part of Calamares - <https://calamares.io> ===
 + *
 + *   SPDX-FileCopyrightText: 2026 Kel Modderman <kelvmod@gmail.com>
@@ -193,10 +218,18 @@ index 000000000..e0eaf0c83
 +}
 +
 +bool
-+isUnlockOffered( bool enabled, bool isLuks2, bool isEfi, const QString& bootLoader, bool tpmPresent )
++isUnlockOffered( bool enabled, bool isLuks2, bool isEfi, const QString& bootLoader, bool tpmPresent, bool enoughMemory )
 +{
-+    return enabled && isLuks2 && isEfi && tpmPresent && !bootLoader.isEmpty() && bootLoader != QStringLiteral( "grub" )
-+        && bootLoader != QStringLiteral( "sb-shim" );
++    return enabled && isLuks2 && isEfi && tpmPresent && enoughMemory && !bootLoader.isEmpty()
++        && bootLoader != QStringLiteral( "grub" ) && bootLoader != QStringLiteral( "sb-shim" );
++}
++
++bool
++hasMemoryFor( quint64 ramBytes, int volumes )
++{
++    constexpr quint64 GiB = 1024ULL * 1024 * 1024;
++    // 5% under, as the welcome module's RAM check
++    return volumes <= 1 || ramBytes >= ( quint64( volumes ) * GiB + 2 * GiB ) / 20 * 19;
 +}
 +
 +PinState
@@ -220,10 +253,10 @@ index 000000000..e0eaf0c83
 +}  // namespace Tpm2
 diff --git a/src/modules/partition/core/Tpm2.h b/src/modules/partition/core/Tpm2.h
 new file mode 100644
-index 000000000..461ea14c5
+index 000000000..3243a72c1
 --- /dev/null
 +++ b/src/modules/partition/core/Tpm2.h
-@@ -0,0 +1,56 @@
+@@ -0,0 +1,64 @@
 +/* === This file is part of Calamares - <https://calamares.io> ===
 + *
 + *   SPDX-FileCopyrightText: 2026 Kel Modderman <kelvmod@gmail.com>
@@ -261,10 +294,18 @@ index 000000000..461ea14c5
 + *
 + * Only when enabled in the configuration, for LUKS2 (systemd's tokens live
 + * in its header), on EFI, with an EFI bootloader that leaves unlocking to
-+ * the initramfs (not grub or sb-shim, which unlock LUKS themselves), and
-+ * with a TPM 2.0 present.
++ * the initramfs (not grub or sb-shim, which unlock LUKS themselves), with
++ * a TPM 2.0 present, and with @p enoughMemory (see hasMemoryFor()).
 + */
-+bool isUnlockOffered( bool enabled, bool isLuks2, bool isEfi, const QString& bootLoader, bool tpmPresent );
++bool isUnlockOffered( bool enabled,
++                      bool isLuks2,
++                      bool isEfi,
++                      const QString& bootLoader,
++                      bool tpmPresent,
++                      bool enoughMemory );
++
++/// @brief Is @p ramBytes (as sysinfo() reports it) enough to stretch the PIN for @p volumes at once?
++bool hasMemoryFor( quint64 ramBytes, int volumes );
 +
 +enum class PinState
 +{
@@ -690,17 +731,16 @@ index 24d63b5a3..2f6f091a3 100644
   </widget>
   <resources/>
 diff --git a/src/modules/partition/jobs/FillGlobalStorageJob.cpp b/src/modules/partition/jobs/FillGlobalStorageJob.cpp
-index 357c1e210..cf0955341 100644
+index 357c1e210..0f97f82cf 100644
 --- a/src/modules/partition/jobs/FillGlobalStorageJob.cpp
 +++ b/src/modules/partition/jobs/FillGlobalStorageJob.cpp
-@@ -134,6 +134,14 @@ mapForPartition( Partition* partition, const QString& uuid )
+@@ -134,6 +134,13 @@ mapForPartition( Partition* partition, const QString& uuid )
              map[ "luksUuid" ] = getLuksUuid( partition->partitionPath() );
              map[ "luksPassphrase" ] = luksFs->passphrase();
              deb << TR( "luksMapperName:", map[ "luksMapperName" ].toString() );
-+            // only the root: the initramfs unlocks it with the token (lukstpm2)
++            // lukstpm2 enrols each one this install formats
 +            const auto* gs = Calamares::JobQueue::instanceGlobalStorage();
-+            if ( gs && gs->value( QStringLiteral( "luksTpm2" ) ).toBool()
-+                 && PartitionInfo::mountPoint( partition ) == QStringLiteral( "/" ) )
++            if ( gs && gs->value( QStringLiteral( "luksTpm2" ) ).toBool() && PartitionInfo::format( partition ) )
 +            {
 +                map[ "luksTpm2" ] = true;
 +                deb << TR( "luksTpm2:", QStringLiteral( "true" ) );
@@ -709,24 +749,28 @@ index 357c1e210..cf0955341 100644
      }
  
 diff --git a/src/modules/partition/partition.conf b/src/modules/partition/partition.conf
-index e77c5d011..c593dabe5 100644
+index e77c5d011..c0bf1929a 100644
 --- a/src/modules/partition/partition.conf
 +++ b/src/modules/partition/partition.conf
-@@ -304,6 +304,30 @@ essentialMounts: [ "live-*", "control", "ventoy" ]
+@@ -304,6 +304,34 @@ essentialMounts: [ "live-*", "control", "ventoy" ]
  # to cypher their disk when installing in enterprise (for example).
  #preCheckEncryption:    false
  
 +# Offer "Unlock with the TPM and a PIN" below the passphrase when the system
-+# is encrypted with the guided choices (erase, replace, alongside): the root
-+# then gets a TPM2 token with a PIN beside its passphrase (the lukstpm2
-+# module enrols it, fstab puts tpm2-device=auto in its crypttab line), and
-+# the initramfs asks for the PIN. The passphrase stays required, for when
-+# the TPM cannot unlock (another machine, a cleared TPM).
++# is encrypted with the guided choices (erase, replace, alongside): each
++# LUKS volume it creates then gets a TPM2 token with a PIN beside its
++# passphrase (the lukstpm2 module enrols them, fstab puts tpm2-device=auto
++# in their crypttab lines), and the PIN is asked once. The passphrase
++# stays required, for when the TPM cannot unlock (another machine, a
++# cleared TPM).
 +#
 +# It is only offered for luksGeneration luks2, on EFI, when a TPM 2.0 is
 +# present, and when the EFI bootloader leaves unlocking to the initramfs:
 +# not grub or sb-shim, which unlock LUKS themselves. Set efiBootLoader (or
 +# efiBootLoaderVar) as in bootloader.conf so that this module knows it.
++# With more than one LUKS volume, lukstpm2 stretches the PIN with 1 GiB of
++# memory for each, so it is then only offered with 1 GiB of RAM per volume
++# plus 2 GiB.
 +#
 +# The target needs systemd-cryptenroll, the tss2 libraries and an
 +# initramfs generator that puts TPM2 support in (dracut finds it once
@@ -779,10 +823,10 @@ index 3418859c4..fd741316e 100644
 +)
 diff --git a/src/modules/partition/tests/Tpm2Tests.cpp b/src/modules/partition/tests/Tpm2Tests.cpp
 new file mode 100644
-index 000000000..cb46ca0f7
+index 000000000..565d8bb28
 --- /dev/null
 +++ b/src/modules/partition/tests/Tpm2Tests.cpp
-@@ -0,0 +1,125 @@
+@@ -0,0 +1,154 @@
 +/* === This file is part of Calamares - <https://calamares.io> ===
 + *
 + *   SPDX-FileCopyrightText: 2026 Kel Modderman <kelvmod@gmail.com>
@@ -812,6 +856,8 @@ index 000000000..cb46ca0f7
 +
 +    void testOffered_data();
 +    void testOffered();
++    void testMemory_data();
++    void testMemory();
 +    void testEfiBootLoader();
 +    void testPin_data();
 +    void testPin();
@@ -835,17 +881,19 @@ index 000000000..cb46ca0f7
 +    QTest::addColumn< bool >( "isEfi" );
 +    QTest::addColumn< QString >( "bootLoader" );
 +    QTest::addColumn< bool >( "tpm" );
++    QTest::addColumn< bool >( "memory" );
 +    QTest::addColumn< bool >( "offered" );
 +
-+    QTest::newRow( "systemd-boot" ) << true << true << true << QStringLiteral( "systemd-boot" ) << true << true;
-+    QTest::newRow( "refind" ) << true << true << true << QStringLiteral( "refind" ) << true << true;
-+    QTest::newRow( "disabled" ) << false << true << true << QStringLiteral( "systemd-boot" ) << true << false;
-+    QTest::newRow( "bios" ) << true << true << false << QStringLiteral( "systemd-boot" ) << true << false;
-+    QTest::newRow( "grub" ) << true << true << true << QStringLiteral( "grub" ) << true << false;
-+    QTest::newRow( "sb-shim" ) << true << true << true << QStringLiteral( "sb-shim" ) << true << false;
-+    QTest::newRow( "unknown" ) << true << true << true << QString() << true << false;
-+    QTest::newRow( "no TPM" ) << true << true << true << QStringLiteral( "systemd-boot" ) << false << false;
-+    QTest::newRow( "luks1" ) << true << false << true << QStringLiteral( "systemd-boot" ) << true << false;
++    QTest::newRow( "systemd-boot" ) << true << true << true << QStringLiteral( "systemd-boot" ) << true << true << true;
++    QTest::newRow( "refind" ) << true << true << true << QStringLiteral( "refind" ) << true << true << true;
++    QTest::newRow( "disabled" ) << false << true << true << QStringLiteral( "systemd-boot" ) << true << true << false;
++    QTest::newRow( "bios" ) << true << true << false << QStringLiteral( "systemd-boot" ) << true << true << false;
++    QTest::newRow( "grub" ) << true << true << true << QStringLiteral( "grub" ) << true << true << false;
++    QTest::newRow( "sb-shim" ) << true << true << true << QStringLiteral( "sb-shim" ) << true << true << false;
++    QTest::newRow( "unknown" ) << true << true << true << QString() << true << true << false;
++    QTest::newRow( "no TPM" ) << true << true << true << QStringLiteral( "systemd-boot" ) << false << true << false;
++    QTest::newRow( "luks1" ) << true << false << true << QStringLiteral( "systemd-boot" ) << true << true << false;
++    QTest::newRow( "no memory" ) << true << true << true << QStringLiteral( "systemd-boot" ) << true << false << false;
 +}
 +
 +void
@@ -856,9 +904,34 @@ index 000000000..cb46ca0f7
 +    QFETCH( bool, isEfi );
 +    QFETCH( QString, bootLoader );
 +    QFETCH( bool, tpm );
++    QFETCH( bool, memory );
 +    QFETCH( bool, offered );
 +
-+    QCOMPARE( Tpm2::isUnlockOffered( enabled, luks2, isEfi, bootLoader, tpm ), offered );
++    QCOMPARE( Tpm2::isUnlockOffered( enabled, luks2, isEfi, bootLoader, tpm, memory ), offered );
++}
++
++void
++Tpm2Tests::testMemory_data()
++{
++    QTest::addColumn< quint64 >( "ramMiB" );
++    QTest::addColumn< int >( "volumes" );
++    QTest::addColumn< bool >( "enough" );
++
++    QTest::newRow( "one volume, 1 GiB" ) << quint64( 1024 ) << 1 << true;
++    QTest::newRow( "two volumes, 3.75 GiB" ) << quint64( 3840 ) << 2 << false;
++    QTest::newRow( "two volumes, 4 GiB machine" ) << quint64( 3932 ) << 2 << true;
++    QTest::newRow( "three volumes, 4 GiB machine" ) << quint64( 3932 ) << 3 << false;
++    QTest::newRow( "three volumes, 5 GiB" ) << quint64( 5120 ) << 3 << true;
++}
++
++void
++Tpm2Tests::testMemory()
++{
++    QFETCH( quint64, ramMiB );
++    QFETCH( int, volumes );
++    QFETCH( bool, enough );
++
++    QCOMPARE( Tpm2::hasMemoryFor( ramMiB * 1024 * 1024, volumes ), enough );
 +}
 +
 +void

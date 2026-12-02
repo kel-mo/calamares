@@ -7,6 +7,10 @@ Description: Enrol a TPM2 token with a PIN
  global storage first, whether or not a token is enrolled. tpm2Pcrs is
  always passed, empty binding none. Both commands run with a timeout.
  .
+ With more than one, the PIN is stretched with 1 GiB each
+ (--tpm2-argon2id-memory, systemd 262 and later), as they unlock at once
+ and systemd's default is up to half the RAM each.
+ .
  A failed enrolment takes tpm2-device=auto back out of crypttab, keeping
  the line's layout, and only warns, as the passphrase still unlocks,
  unless tpm2Required is set. A key file from luksbootkeyfile means the
@@ -17,7 +21,7 @@ Description: Enrol a TPM2 token with a PIN
  .
 Author: Kel Modderman <kelvmod@gmail.com>
 Forwarded: not-yet
-Last-Update: 2026-11-30
+Last-Update: 2026-12-02
 ---
 diff --git a/src/modules/lukstpm2/CMakeLists.txt b/src/modules/lukstpm2/CMakeLists.txt
 new file mode 100644
@@ -41,10 +45,10 @@ index 000000000..c84cbcc01
 +calamares_add_test(lukstpm2test SOURCES Tests.cpp LuksTpm2Job.cpp)
 diff --git a/src/modules/lukstpm2/LuksTpm2Job.cpp b/src/modules/lukstpm2/LuksTpm2Job.cpp
 new file mode 100644
-index 000000000..05bc28abc
+index 000000000..6d98b723d
 --- /dev/null
 +++ b/src/modules/lukstpm2/LuksTpm2Job.cpp
-@@ -0,0 +1,245 @@
+@@ -0,0 +1,270 @@
 +/* === This file is part of Calamares - <https://calamares.io> ===
 + *
 + *   SPDX-FileCopyrightText: 2026 Kel Modderman <kelvmod@gmail.com>
@@ -85,16 +89,21 @@ index 000000000..05bc28abc
 +/** @brief The systemd-cryptenroll command for a TPM2 token with a PIN on @p device
 + *
 + * The passphrase and PIN are not in it: they go in the environment, which
-+ * is not logged.
++ * is not logged. A non-empty @p pinMemory sets the memory for stretching
++ * the PIN.
 + */
 +STATICTEST QStringList
-+enrolCommand( const QString& device, const QString& pcrs )
++enrolCommand( const QString& device, const QString& pcrs, const QString& pinMemory )
 +{
-+    return { QStringLiteral( "systemd-cryptenroll" ),
-+             QStringLiteral( "--tpm2-device=auto" ),
-+             QStringLiteral( "--tpm2-with-pin=yes" ),
-+             QStringLiteral( "--tpm2-pcrs=" ) + pcrs,
-+             device };
++    QStringList command { QStringLiteral( "systemd-cryptenroll" ),
++                          QStringLiteral( "--tpm2-device=auto" ),
++                          QStringLiteral( "--tpm2-with-pin=yes" ),
++                          QStringLiteral( "--tpm2-pcrs=" ) + pcrs };
++    if ( !pinMemory.isEmpty() )
++    {
++        command << QStringLiteral( "--tpm2-argon2id-memory=" ) + pinMemory;
++    }
++    return command << device;
 +}
 +
 +/** @brief @p crypttab with tpm2-device=auto taken out of @p mapperName's line
@@ -169,14 +178,17 @@ index 000000000..05bc28abc
 +}
 +
 +QString
-+LuksTpm2Job::enrol( const QString& device, const QString& passphrase, const QString& pin ) const
++LuksTpm2Job::enrol( const QString& device,
++                    const QString& passphrase,
++                    const QString& pin,
++                    const QString& pinMemory ) const
 +{
 +    if ( device.isEmpty() || passphrase.isEmpty() || pin.isEmpty() )
 +    {
 +        return QStringLiteral( "no device, passphrase or PIN" );
 +    }
 +
-+    Calamares::Utils::Runner enrolment( enrolCommand( device, m_pcrs ) );
++    Calamares::Utils::Runner enrolment( enrolCommand( device, m_pcrs, pinMemory ) );
 +    enrolment.setLocation( targetLocation() )
 +        .setTimeout( std::chrono::seconds( 120 ) )
 +        .addEnvironment( QStringLiteral( "PASSWORD" ), passphrase )
@@ -233,6 +245,22 @@ index 000000000..05bc28abc
 +    // luksbootkeyfile decides at exec time: a key file means the bootloader
 +    // (GRUB) unlocks LUKS itself, as when it was chosen after the partition page
 +    const bool keyfile = QFile::exists( root + QStringLiteral( "/crypto_keyfile.bin" ) );
++    // volumes unlock at once: systemd's default, up to half the RAM each, runs out
++    QString pinMemory;
++    if ( wanted.size() > 1 && !keyfile )
++    {
++        Calamares::Utils::Runner help( { QStringLiteral( "systemd-cryptenroll" ), QStringLiteral( "--help" ) } );
++        help.setLocation( targetLocation() ).setTimeout( std::chrono::seconds( 10 ) );
++        const auto r = help.run();
++        if ( r.getExitCode() != 0 )
++        {
++            cWarning() << "systemd-cryptenroll --help exited" << r.getExitCode();
++        }
++        else if ( r.getOutput().contains( QStringLiteral( "--tpm2-argon2id-memory=" ) ) )
++        {
++            pinMemory = QStringLiteral( "1G" );
++        }
++    }
 +    QStringList failed;
 +    for ( const QVariant& partition : std::as_const( wanted ) )
 +    {
@@ -246,7 +274,8 @@ index 000000000..05bc28abc
 +        }
 +        else
 +        {
-+            const QString why = enrol( device, map.value( QStringLiteral( "luksPassphrase" ) ).toString(), pin );
++            const QString why
++                = enrol( device, map.value( QStringLiteral( "luksPassphrase" ) ).toString(), pin, pinMemory );
 +            if ( why.isEmpty() )
 +            {
 +                cDebug() << "TPM2 token with a PIN enrolled for" << device;
@@ -292,10 +321,10 @@ index 000000000..05bc28abc
 +CALAMARES_PLUGIN_FACTORY_DEFINITION( LuksTpm2JobFactory, registerPlugin< LuksTpm2Job >(); )
 diff --git a/src/modules/lukstpm2/LuksTpm2Job.h b/src/modules/lukstpm2/LuksTpm2Job.h
 new file mode 100644
-index 000000000..94019123e
+index 000000000..7c24605dd
 --- /dev/null
 +++ b/src/modules/lukstpm2/LuksTpm2Job.h
-@@ -0,0 +1,49 @@
+@@ -0,0 +1,50 @@
 +/* === This file is part of Calamares - <https://calamares.io> ===
 + *
 + *   SPDX-FileCopyrightText: 2026 Kel Modderman <kelvmod@gmail.com>
@@ -336,7 +365,8 @@ index 000000000..94019123e
 +    void setConfigurationMap( const QVariantMap& configurationMap ) override;
 +
 +private:
-+    QString enrol( const QString& device, const QString& passphrase, const QString& pin ) const;
++    QString
++    enrol( const QString& device, const QString& passphrase, const QString& pin, const QString& pinMemory ) const;
 +
 +    QString m_pcrs;
 +    bool m_required = false;
@@ -347,10 +377,10 @@ index 000000000..94019123e
 +#endif  // LUKSTPM2JOB_H
 diff --git a/src/modules/lukstpm2/Tests.cpp b/src/modules/lukstpm2/Tests.cpp
 new file mode 100644
-index 000000000..e09daf844
+index 000000000..b47db0f16
 --- /dev/null
 +++ b/src/modules/lukstpm2/Tests.cpp
-@@ -0,0 +1,112 @@
+@@ -0,0 +1,114 @@
 +/* === This file is part of Calamares - <https://calamares.io> ===
 + *
 + *   SPDX-FileCopyrightText: 2026 Kel Modderman <kelvmod@gmail.com>
@@ -368,7 +398,7 @@ index 000000000..e09daf844
 +#define STATICTEST extern
 +
 +// Implementation details
-+STATICTEST QStringList enrolCommand( const QString& device, const QString& pcrs );
++STATICTEST QStringList enrolCommand( const QString& device, const QString& pcrs, const QString& pinMemory );
 +STATICTEST QString dropTpm2Option( const QString& crypttab, const QString& mapperName );
 +STATICTEST bool hasTpm2Token( const QString& dump );
 +
@@ -400,9 +430,11 @@ index 000000000..e09daf844
 +{
 +    const QString device = QStringLiteral( "/dev/nvme0n1p2" );
 +    QCOMPARE(
-+        enrolCommand( device, QString() ),
++        enrolCommand( device, QString(), QString() ),
 +        QStringList( { "systemd-cryptenroll", "--tpm2-device=auto", "--tpm2-with-pin=yes", "--tpm2-pcrs=", device } ) );
-+    QCOMPARE( enrolCommand( device, QStringLiteral( "7" ) ).at( 3 ), QStringLiteral( "--tpm2-pcrs=7" ) );
++    QCOMPARE( enrolCommand( device, QStringLiteral( "7" ), QString() ).at( 3 ), QStringLiteral( "--tpm2-pcrs=7" ) );
++    QCOMPARE( enrolCommand( device, QString(), QStringLiteral( "1G" ) ).mid( 4 ),
++              QStringList( { "--tpm2-argon2id-memory=1G", device } ) );
 +}
 +
 +void
@@ -465,10 +497,10 @@ index 000000000..e09daf844
 +#include "Tests.moc"
 diff --git a/src/modules/lukstpm2/lukstpm2.conf b/src/modules/lukstpm2/lukstpm2.conf
 new file mode 100644
-index 000000000..352254823
+index 000000000..e16da15ab
 --- /dev/null
 +++ b/src/modules/lukstpm2/lukstpm2.conf
-@@ -0,0 +1,28 @@
+@@ -0,0 +1,30 @@
 +# SPDX-FileCopyrightText: no
 +# SPDX-License-Identifier: CC0-1.0
 +#
@@ -483,7 +515,9 @@ index 000000000..352254823
 +#
 +# The target needs systemd-cryptenroll and the tss2 libraries; the job runs
 +# systemd-cryptenroll in the target with the passphrase and PIN in its
-+# environment, never on its command line.
++# environment, never on its command line. With more than one partition,
++# they unlock at once, so the PIN is stretched with 1 GiB of memory for
++# each (systemd 262 and later).
 +---
 +# PCRs to bind the token to, as for systemd-cryptenroll --tpm2-pcrs.
 +# Empty binds none, and the PIN is the protection. Bind at install time
