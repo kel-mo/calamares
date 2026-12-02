@@ -1,6 +1,9 @@
 dracutlukscfg-keyfile-exists.patch
 openrcdmcryptcfg-keyfile-exists.patch
 luksbootkeyfile-skip-esp-initramfs.patch
+partition-efi-bootloader.patch
+luksbootkeyfile-efi-bootloader.patch
+bootloader-efi-bootloader.patch
 partition-tpm2-unlock.patch
 fstab-tpm2-device.patch
 lukstpm2-module.patch

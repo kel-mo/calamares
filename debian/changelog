@@ -1,3 +1,14 @@
+calamares (3.4.3-1.8) unstable; urgency=medium
+
+  * Non-maintainer upload.
+  * The EFI bootloader can be set once, in partition.conf, and the
+    bootloader and luksbootkeyfile modules follow it.
+  * With the TPM option, the install fails if the TPM cannot be set up,
+    instead of going on without it.
+  * Run the bootloader module's tests at build time.
+
+ -- Kel Modderman <kelvmod@gmail.com>  Wed, 02 Dec 2026 21:15:01 +1000
+
 calamares (3.4.3-1.7) unstable; urgency=medium
 
   * Non-maintainer upload.
