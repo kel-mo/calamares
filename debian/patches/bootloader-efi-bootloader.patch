@@ -6,7 +6,7 @@ Description: Follow the partition module's EFI bootloader
  .
 Author: Kel Modderman <kelvmod@gmail.com>
 Forwarded: not-yet
-Last-Update: 2026-12-02
+Last-Update: 2026-12-03
 ---
 diff --git a/src/modules/bootloader/bootloader.conf b/src/modules/bootloader/bootloader.conf
 index 2105f27f9..59ffd0d40 100644
@@ -21,10 +21,10 @@ index 2105f27f9..59ffd0d40 100644
  
  # systemd-boot configuration files settings
 diff --git a/src/modules/bootloader/main.py b/src/modules/bootloader/main.py
-index 268632203..d4d5d6d8b 100644
+index 268632203..fd9dfd499 100644
 --- a/src/modules/bootloader/main.py
 +++ b/src/modules/bootloader/main.py
-@@ -867,11 +867,26 @@ def install_refind(efi_directory):
+@@ -867,11 +867,28 @@ def install_refind(efi_directory):
      update_refind_config(efi_directory, installation_root_path)
  
  
@@ -37,6 +37,8 @@ index 268632203..d4d5d6d8b 100644
 +    partition.conf's efiBootLoader, which the partition module puts in
 +    global storage; it overrides this module's. None when there is none.
 +    """
++    if not libcalamares.globalstorage.contains("efiBootLoader"):
++        return None
 +    published = libcalamares.globalstorage.value("efiBootLoader")
 +    if not published:
 +        return None
@@ -55,7 +57,7 @@ index 268632203..d4d5d6d8b 100644
  
      :param fw_type:
      :return:
-@@ -897,6 +912,24 @@ def prepare_bootloader(fw_type, install_hybrid_grub):
+@@ -897,6 +914,24 @@ def prepare_bootloader(fw_type, install_hybrid_grub):
                  return
              else:
                  pass
@@ -80,7 +82,7 @@ index 268632203..d4d5d6d8b 100644
  
      # If the user has selected not to install bootloader, bail out here
      if efi_boot_loader.casefold() == "none":
-@@ -935,7 +968,8 @@ def run():
+@@ -935,7 +970,8 @@ def run():
      boot_loader = libcalamares.globalstorage.value("bootLoader")
  
      install_hybrid_grub = libcalamares.job.configuration.get("installHybridGRUB", False)
@@ -90,7 +92,7 @@ index 268632203..d4d5d6d8b 100644
  
      if install_hybrid_grub == True and efi_boot_loader != "grub":
          raise ValueError(f"efi_boot_loader '{efi_boot_loader}' is illegal when install_hybrid_grub is 'true'!")
-@@ -953,7 +987,7 @@ def run():
+@@ -953,7 +989,7 @@ def run():
              return None
  
      try:
