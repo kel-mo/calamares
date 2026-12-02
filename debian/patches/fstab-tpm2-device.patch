@@ -1,23 +1,24 @@
-Description: Add tpm2-device=auto for a root unlocked with its TPM2 token
+Description: Add tpm2-device=auto for partitions with a TPM2 token
  A partition marked luksTpm2 gets tpm2-device=auto in its crypttab
- options, so the initramfs unlocks it with the TPM2 token and asks for
- its PIN.
+ options, so it unlocks with the TPM2 token and asks for its PIN. A swap
+ also gets x-initrd.attach, so the initramfs opens it for resume.
  .
 Author: Kel Modderman <kelvmod@gmail.com>
 Forwarded: not-yet
-Last-Update: 2026-11-30
+Last-Update: 2026-12-02
 ---
 diff --git a/src/modules/fstab/main.py b/src/modules/fstab/main.py
-index bd7ae77c3..3cd9ca696 100755
+index bd7ae77c3..9b73fa1bb 100755
 --- a/src/modules/fstab/main.py
 +++ b/src/modules/fstab/main.py
-@@ -173,6 +173,10 @@ class FstabGenerator(object):
+@@ -173,6 +173,11 @@ class FstabGenerator(object):
                  password = "none"
                  crypttab_options = ""
  
-+        # the initramfs unlocks the root with its TPM2 token (lukstpm2)
++        # unlocked with its TPM2 token (lukstpm2); dracut takes swap into the initramfs only with x-initrd.attach
 +        if partition.get("luksTpm2"):
-+            crypttab_options = ",".join(o for o in (crypttab_options, "tpm2-device=auto") if o)
++            extra = ["tpm2-device=auto"] + (["x-initrd.attach"] if partition.get("fs") == "linuxswap" else [])
++            crypttab_options = ",".join(o for o in [crypttab_options] + extra if o)
 +
          return dict(
              name=mapper_name,

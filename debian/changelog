@@ -1,3 +1,11 @@
+calamares (3.4.3-1.6) unstable; urgency=medium
+
+  * Non-maintainer upload.
+  * With the TPM option, every encrypted partition the install makes
+    unlocks with the TPM and one PIN, when there is enough RAM.
+
+ -- Kel Modderman <kelvmod@gmail.com>  Wed, 02 Dec 2026 14:10:01 +1000
+
 calamares (3.4.3-1.5) unstable; urgency=medium
 
   * Non-maintainer upload.

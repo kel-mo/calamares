@@ -11,10 +11,10 @@ Forwarded: not-yet
 Last-Update: 2026-12-01
 ---
 diff --git a/src/modules/partition/jobs/FillGlobalStorageJob.cpp b/src/modules/partition/jobs/FillGlobalStorageJob.cpp
-index cf0955341..7f39d5a9a 100644
+index 0f97f82cf..8c604899b 100644
 --- a/src/modules/partition/jobs/FillGlobalStorageJob.cpp
 +++ b/src/modules/partition/jobs/FillGlobalStorageJob.cpp
-@@ -295,6 +295,21 @@ FillGlobalStorageJob::prettyDescription() const
+@@ -294,6 +294,21 @@ FillGlobalStorageJob::prettyDescription() const
                      }
                  }
              }
