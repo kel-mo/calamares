@@ -28,7 +28,7 @@ index b5185bcea..7aaffa056 100644
              gui/ChoicePage.cpp
              gui/CreatePartitionDialog.cpp
 diff --git a/src/modules/partition/Config.cpp b/src/modules/partition/Config.cpp
-index b2f88789a..d4b783df4 100644
+index a55fa194a..aef8d3834 100644
 --- a/src/modules/partition/Config.cpp
 +++ b/src/modules/partition/Config.cpp
 @@ -10,11 +10,13 @@
@@ -45,8 +45,8 @@ index b2f88789a..d4b783df4 100644
  #include "utils/Variant.h"
  
  Config::Config( QObject* parent )
-@@ -415,6 +417,20 @@ Config::fillConfigurationFSTypes( const QVariantMap& configurationMap )
-     Q_EMIT replaceModeFilesystemChanged( m_replaceFileSystemChoice );
+@@ -426,6 +428,20 @@ Config::efiBootLoader() const
+     return m_efiBootLoader;
  }
  
 +bool
@@ -57,7 +57,7 @@ index b2f88789a..d4b783df4 100644
 +    return Tpm2::isUnlockOffered( m_tpm2Unlock,
 +                                  m_luksFileSystemType == LuksGeneration::Luks2,
 +                                  PartUtils::isEfiSystem(),
-+                                  Tpm2::efiBootLoader( m_efiBootLoader, m_efiBootLoaderVar ),
++                                  efiBootLoader(),
 +                                  Tpm2::isTpm2Present(),
 +                                  Tpm2::hasMemoryFor( Calamares::System::instance()->getTotalMemoryB().first,
 +                                                      qMax( 1, m_layoutEncrypted ) + ( choiceSwap ? 1 : 0 ) ) );
@@ -66,14 +66,12 @@ index b2f88789a..d4b783df4 100644
  void
  Config::setConfigurationMap( const QVariantMap& configurationMap )
  {
-@@ -446,6 +462,25 @@ Config::setConfigurationMap( const QVariantMap& configurationMap )
+@@ -457,6 +473,19 @@ Config::setConfigurationMap( const QVariantMap& configurationMap )
      m_allowManualPartitioning = Calamares::getBool( configurationMap, "allowManualPartitioning", true );
      m_preCheckEncryption = Calamares::getBool( configurationMap, "preCheckEncryption", false );
      m_showNotEncryptedBootMessage = Calamares::getBool( configurationMap, "showNotEncryptedBootMessage", true );
 +    m_tpm2Unlock = Calamares::getBool( configurationMap, "tpm2Unlock", false );
 +    m_tpm2PinMinLength = qMax( 1, int( Calamares::getInteger( configurationMap, "tpm2PinMinLength", 4 ) ) );
-+    m_efiBootLoader = Calamares::getString( configurationMap, "efiBootLoader" );
-+    m_efiBootLoaderVar = Calamares::getString( configurationMap, "efiBootLoaderVar" );
 +    m_layoutEncrypted = 0;
 +    for ( const auto& entry : configurationMap.value( QStringLiteral( "partitionLayout" ) ).toList() )
 +    {
@@ -85,15 +83,22 @@ index b2f88789a..d4b783df4 100644
 +            ++m_layoutEncrypted;
 +        }
 +    }
+     m_requiredPartitionTableType = Calamares::getStringList( configurationMap, "requiredPartitionTableType" );
+ 
+     {
+@@ -468,6 +497,10 @@ Config::setConfigurationMap( const QVariantMap& configurationMap )
+     m_essentialMounts= Calamares::getStringList( configurationMap, "essentialMounts" );
+     m_efiBootLoader = Calamares::getString( configurationMap, "efiBootLoader" );
+     m_efiBootLoaderVar = Calamares::getString( configurationMap, "efiBootLoaderVar" );
 +    if ( m_tpm2Unlock && m_efiBootLoader.isEmpty() && m_efiBootLoaderVar.isEmpty() )
 +    {
 +        cWarning() << "tpm2Unlock is set without efiBootLoader or efiBootLoaderVar, so it is never offered.";
 +    }
-     m_requiredPartitionTableType = Calamares::getStringList( configurationMap, "requiredPartitionTableType" );
  
-     {
+     Calamares::GlobalStorage* gs = Calamares::JobQueue::instance()->globalStorage();
+     gs->insert( "armInstall", Calamares::getBool( configurationMap, "armInstall", false ) );
 diff --git a/src/modules/partition/Config.h b/src/modules/partition/Config.h
-index d2dfec64d..b9a1b6fef 100644
+index c39215886..d7e353363 100644
 --- a/src/modules/partition/Config.h
 +++ b/src/modules/partition/Config.h
 @@ -178,6 +178,11 @@ public:
@@ -108,18 +113,16 @@ index d2dfec64d..b9a1b6fef 100644
      bool isLVMEnabled() const { return m_isLVMEnabled; }
  
      /** @brief A list of names that can follow /dev/mapper/ that must not be closed
-@@ -222,6 +227,11 @@ private:
+@@ -225,6 +230,9 @@ private:
      bool m_allowManualPartitioning = true;
      bool m_preCheckEncryption = false;
      bool m_showNotEncryptedBootMessage = true;
 +    bool m_tpm2Unlock = false;
 +    int m_layoutEncrypted = 0;
 +    int m_tpm2PinMinLength = 4;
-+    QString m_efiBootLoader;
-+    QString m_efiBootLoaderVar;
      bool m_isLVMEnabled = true;
      QStringList m_essentialMounts;
- };
+     QString m_efiBootLoader;
 diff --git a/src/modules/partition/PartitionViewStep.cpp b/src/modules/partition/PartitionViewStep.cpp
 index f19d90622..c2045e81d 100644
 --- a/src/modules/partition/PartitionViewStep.cpp
@@ -152,10 +155,10 @@ index f19d90622..c2045e81d 100644
      const QString startList = QStringLiteral( "<br/><br/><ul>" );
 diff --git a/src/modules/partition/core/Tpm2.cpp b/src/modules/partition/core/Tpm2.cpp
 new file mode 100644
-index 000000000..e06fa4893
+index 000000000..6ddc0a7d7
 --- /dev/null
 +++ b/src/modules/partition/core/Tpm2.cpp
-@@ -0,0 +1,80 @@
+@@ -0,0 +1,66 @@
 +/* === This file is part of Calamares - <https://calamares.io> ===
 + *
 + *   SPDX-FileCopyrightText: 2026 Kel Modderman <kelvmod@gmail.com>
@@ -166,9 +169,6 @@ index 000000000..e06fa4893
 + */
 +
 +#include "Tpm2.h"
-+
-+#include "GlobalStorage.h"
-+#include "JobQueue.h"
 +
 +#include <QFile>
 +
@@ -184,17 +184,6 @@ index 000000000..e06fa4893
 +        return false;
 +    }
 +    return major.readAll().trimmed() == "2" && QFile::exists( QStringLiteral( "/dev/tpmrm0" ) );
-+}
-+
-+QString
-+efiBootLoader( const QString& efiBootLoader, const QString& efiBootLoaderVar )
-+{
-+    const auto* gs = Calamares::JobQueue::instanceGlobalStorage();
-+    if ( gs && !efiBootLoaderVar.isEmpty() && gs->contains( efiBootLoaderVar ) )
-+    {
-+        return gs->value( efiBootLoaderVar ).toString();
-+    }
-+    return efiBootLoader;
 +}
 +
 +bool
@@ -238,10 +227,10 @@ index 000000000..e06fa4893
 +}  // namespace Tpm2
 diff --git a/src/modules/partition/core/Tpm2.h b/src/modules/partition/core/Tpm2.h
 new file mode 100644
-index 000000000..74cc43bed
+index 000000000..b46d97fc8
 --- /dev/null
 +++ b/src/modules/partition/core/Tpm2.h
-@@ -0,0 +1,51 @@
+@@ -0,0 +1,48 @@
 +/* === This file is part of Calamares - <https://calamares.io> ===
 + *
 + *   SPDX-FileCopyrightText: 2026 Kel Modderman <kelvmod@gmail.com>
@@ -263,9 +252,6 @@ index 000000000..74cc43bed
 +
 +/// @brief Is there a TPM 2.0 the kernel exposes through a resource manager?
 +bool isTpm2Present();
-+
-+/// @brief The EFI bootloader: GS[@p efiBootLoaderVar] when set, else @p efiBootLoader
-+QString efiBootLoader( const QString& efiBootLoader, const QString& efiBootLoaderVar );
 +
 +/// @brief Is "Unlock with the TPM and a PIN" offered? Every flag true, and @p bootLoader set but not grub or sb-shim
 +bool isUnlockOffered( bool enabled,
@@ -697,10 +683,10 @@ index 24d63b5a3..2f6f091a3 100644
   </widget>
   <resources/>
 diff --git a/src/modules/partition/jobs/FillGlobalStorageJob.cpp b/src/modules/partition/jobs/FillGlobalStorageJob.cpp
-index 357c1e210..ef298379d 100644
+index fa0c4b3f0..d0258ef89 100644
 --- a/src/modules/partition/jobs/FillGlobalStorageJob.cpp
 +++ b/src/modules/partition/jobs/FillGlobalStorageJob.cpp
-@@ -134,6 +134,12 @@ mapForPartition( Partition* partition, const QString& uuid )
+@@ -135,6 +135,12 @@ mapForPartition( Partition* partition, const QString& uuid )
              map[ "luksUuid" ] = getLuksUuid( partition->partitionPath() );
              map[ "luksPassphrase" ] = luksFs->passphrase();
              deb << TR( "luksMapperName:", map[ "luksMapperName" ].toString() );
@@ -714,10 +700,10 @@ index 357c1e210..ef298379d 100644
      }
  
 diff --git a/src/modules/partition/partition.conf b/src/modules/partition/partition.conf
-index e77c5d011..c0bf1929a 100644
+index 65599fd32..7cc2584f1 100644
 --- a/src/modules/partition/partition.conf
 +++ b/src/modules/partition/partition.conf
-@@ -304,6 +304,34 @@ essentialMounts: [ "live-*", "control", "ventoy" ]
+@@ -316,6 +316,29 @@ essentialMounts: [ "live-*", "control", "ventoy" ]
  # to cypher their disk when installing in enterprise (for example).
  #preCheckEncryption:    false
  
@@ -732,7 +718,7 @@ index e77c5d011..c0bf1929a 100644
 +# It is only offered for luksGeneration luks2, on EFI, when a TPM 2.0 is
 +# present, and when the EFI bootloader leaves unlocking to the initramfs:
 +# not grub or sb-shim, which unlock LUKS themselves. Set efiBootLoader (or
-+# efiBootLoaderVar) as in bootloader.conf so that this module knows it.
++# efiBootLoaderVar) above so that this module knows it.
 +# With more than one LUKS volume, lukstpm2 stretches the PIN with 1 GiB of
 +# memory for each, so it is then only offered with 1 GiB of RAM per volume
 +# plus 2 GiB.
@@ -743,30 +729,23 @@ index e77c5d011..c0bf1929a 100644
 +#tpm2Unlock: false
 +# The shortest PIN accepted. Default is 4.
 +#tpm2PinMinLength: 4
-+# A variable from global storage which overrides the value of efiBootLoader,
-+# when it is set there
-+#efiBootLoaderVar: "packagechooser_bootloader"
-+# The bootloader for EFI installations, as in bootloader.conf
-+#efiBootLoader: "systemd-boot"
 +
  # LVM support
  #
  # There is only one sub-key available, *enable* (defaults to true)
 diff --git a/src/modules/partition/partition.schema.yaml b/src/modules/partition/partition.schema.yaml
-index 07763aef4..8419f9a9e 100644
+index 2926b20bd..8ce92c4a3 100644
 --- a/src/modules/partition/partition.schema.yaml
 +++ b/src/modules/partition/partition.schema.yaml
-@@ -42,6 +42,10 @@ properties:
+@@ -42,6 +42,8 @@ properties:
      luksGeneration: { type: string, enum: [luks1, luks2] }  # Also allows "luks" as alias of "luks1"
      enableLuksAutomatedPartitioning: { type: boolean, default: false }
      preCheckEncryption: { type: boolean, default: false }
 +    tpm2Unlock: { type: boolean, default: false }
 +    tpm2PinMinLength: { type: integer, minimum: 1, default: 4 }
-+    efiBootLoaderVar: { type: string }
-+    efiBootLoader: { type: string }
      essentialMounts: { type: array, items: { type: string } } # List of names under /dev/mapper not to close
- 
-     allowManualPartitioning: { type: boolean, default: true }
+     efiBootLoaderVar: { type: string }
+     efiBootLoader: { type: string }
 diff --git a/src/modules/partition/tests/CMakeLists.txt b/src/modules/partition/tests/CMakeLists.txt
 index 3418859c4..fd741316e 100644
 --- a/src/modules/partition/tests/CMakeLists.txt
@@ -788,10 +767,10 @@ index 3418859c4..fd741316e 100644
 +)
 diff --git a/src/modules/partition/tests/Tpm2Tests.cpp b/src/modules/partition/tests/Tpm2Tests.cpp
 new file mode 100644
-index 000000000..2a86ec020
+index 000000000..68c04130a
 --- /dev/null
 +++ b/src/modules/partition/tests/Tpm2Tests.cpp
-@@ -0,0 +1,164 @@
+@@ -0,0 +1,142 @@
 +/* === This file is part of Calamares - <https://calamares.io> ===
 + *
 + *   SPDX-FileCopyrightText: 2026 Kel Modderman <kelvmod@gmail.com>
@@ -803,8 +782,6 @@ index 000000000..2a86ec020
 +
 +#include "core/Tpm2.h"
 +
-+#include "GlobalStorage.h"
-+#include "JobQueue.h"
 +#include "utils/Logger.h"
 +
 +#include <QtTest/QtTest>
@@ -823,7 +800,6 @@ index 000000000..2a86ec020
 +    void testOffered();
 +    void testMemory_data();
 +    void testMemory();
-+    void testEfiBootLoader();
 +    void testPin_data();
 +    void testPin();
 +    void testPinLineBreak();
@@ -833,10 +809,6 @@ index 000000000..2a86ec020
 +Tpm2Tests::initTestCase()
 +{
 +    Logger::setupLogLevel( Logger::LOGDEBUG );
-+    if ( !Calamares::JobQueue::instance() )
-+    {
-+        (void)new Calamares::JobQueue();
-+    }
 +}
 +
 +void
@@ -898,21 +870,6 @@ index 000000000..2a86ec020
 +    QFETCH( bool, enough );
 +
 +    QCOMPARE( Tpm2::hasMemoryFor( ramMiB * 1024 * 1024, volumes ), enough );
-+}
-+
-+void
-+Tpm2Tests::testEfiBootLoader()
-+{
-+    auto* gs = Calamares::JobQueue::instanceGlobalStorage();
-+    QVERIFY( gs );
-+    const QString var = QStringLiteral( "packagechooser_bootloader" );
-+    const QString sdboot = QStringLiteral( "systemd-boot" );
-+
-+    QCOMPARE( Tpm2::efiBootLoader( sdboot, QString() ), sdboot );
-+    QCOMPARE( Tpm2::efiBootLoader( sdboot, var ), sdboot );  // not set in GS
-+    gs->insert( var, QStringLiteral( "grub" ) );
-+    QCOMPARE( Tpm2::efiBootLoader( sdboot, var ), QStringLiteral( "grub" ) );
-+    QCOMPARE( Tpm2::efiBootLoader( QString(), var ), QStringLiteral( "grub" ) );
 +}
 +
 +void

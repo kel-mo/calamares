@@ -1,0 +1,101 @@
+Description: Follow the partition module's EFI bootloader
+ Global storage efiBootLoader, when the partition module publishes it,
+ overrides efiBootLoader and efiBootLoaderVar here, with a warning when
+ they differ; the installHybridGRUB check uses it too. With nothing
+ published, nothing changes.
+ .
+Author: Kel Modderman <kelvmod@gmail.com>
+Forwarded: not-yet
+Last-Update: 2026-12-02
+---
+diff --git a/src/modules/bootloader/bootloader.conf b/src/modules/bootloader/bootloader.conf
+index 2105f27f9..59ffd0d40 100644
+--- a/src/modules/bootloader/bootloader.conf
++++ b/src/modules/bootloader/bootloader.conf
+@@ -14,6 +14,7 @@
+ 
+ # Define which bootloader you want to use for EFI installations
+ # Possible options are 'grub', 'sb-shim', 'refind` and 'systemd-boot'.
++# When partition.conf sets efiBootLoader, that is used instead of both.
+ efiBootLoader: "grub"
+ 
+ # systemd-boot configuration files settings
+diff --git a/src/modules/bootloader/main.py b/src/modules/bootloader/main.py
+index 268632203..d4d5d6d8b 100644
+--- a/src/modules/bootloader/main.py
++++ b/src/modules/bootloader/main.py
+@@ -867,11 +867,26 @@ def install_refind(efi_directory):
+     update_refind_config(efi_directory, installation_root_path)
+ 
+ 
+-def prepare_bootloader(fw_type, install_hybrid_grub):
++def published_efi_boot_loader():
+     """
+-    Prepares bootloader.
+-    Based on value 'efi_boot_loader', it either calls systemd-boot
+-    or grub to be installed.
++    partition.conf's efiBootLoader, which the partition module puts in
++    global storage; it overrides this module's. None when there is none.
++    """
++    published = libcalamares.globalstorage.value("efiBootLoader")
++    if not published:
++        return None
++    own = libcalamares.job.configuration.get("efiBootLoader")
++    gs_name = libcalamares.job.configuration.get("efiBootLoaderVar")
++    if gs_name and libcalamares.globalstorage.contains(gs_name):
++        own = libcalamares.globalstorage.value(gs_name)
++    if own and own != published:
++        libcalamares.utils.warning(f"The EFI bootloader is {published} from the partition module, not {own}")
++    return published
++
++
++def configured_efi_boot_loader(fw_type, install_hybrid_grub):
++    """
++    This module's EFI bootloader: GS[efiBootLoaderVar], else efiBootLoader.
+ 
+     :param fw_type:
+     :return:
+@@ -897,6 +912,24 @@ def prepare_bootloader(fw_type, install_hybrid_grub):
+                 return
+             else:
+                 pass
++    return efi_boot_loader
++
++
++def prepare_bootloader(fw_type, install_hybrid_grub, efi_boot_loader):
++    """
++    Prepares bootloader.
++    Based on value 'efi_boot_loader', it either calls systemd-boot
++    or grub to be installed.
++
++    :param fw_type:
++    :param efi_boot_loader: partition.conf's, else None for this module's
++    :return:
++    """
++
++    if not efi_boot_loader:
++        efi_boot_loader = configured_efi_boot_loader(fw_type, install_hybrid_grub)
++        if efi_boot_loader is None:
++            return None
+ 
+     # If the user has selected not to install bootloader, bail out here
+     if efi_boot_loader.casefold() == "none":
+@@ -935,7 +968,8 @@ def run():
+     boot_loader = libcalamares.globalstorage.value("bootLoader")
+ 
+     install_hybrid_grub = libcalamares.job.configuration.get("installHybridGRUB", False)
+-    efi_boot_loader = libcalamares.job.configuration.get("efiBootLoader", "")
++    published = published_efi_boot_loader()
++    efi_boot_loader = published or libcalamares.job.configuration.get("efiBootLoader", "")
+ 
+     if install_hybrid_grub == True and efi_boot_loader != "grub":
+         raise ValueError(f"efi_boot_loader '{efi_boot_loader}' is illegal when install_hybrid_grub is 'true'!")
+@@ -953,7 +987,7 @@ def run():
+             return None
+ 
+     try:
+-        prepare_bootloader(fw_type, install_hybrid_grub)
++        prepare_bootloader(fw_type, install_hybrid_grub, published)
+     except subprocess.CalledProcessError as e:
+         libcalamares.utils.warning(str(e))
+         libcalamares.utils.debug("stdout:" + str(e.stdout))
