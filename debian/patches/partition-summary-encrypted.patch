@@ -1,24 +1,19 @@
 Description: Say on the summary that the root is encrypted, and how
- The summary listed a LUKS-encrypted root as a plain system partition;
- the LUKS label under the "After" bar was the only sign. It now adds that
- the system partition is encrypted and, with luksTpm2, that it is
- unlocked at boot with the TPM and a PIN. A root encrypted another way,
- ZFS native encryption or a logical volume on an encrypted PV, gets no
- such line.
+ With luksTpm2 it adds that the root unlocks with the TPM and a PIN. A
+ ZFS root, or one on an encrypted LVM PV, gets no line.
  .
 Author: Kel Modderman <kelvmod@gmail.com>
 Forwarded: not-yet
-Last-Update: 2026-12-01
+Last-Update: 2026-12-02
 ---
 diff --git a/src/modules/partition/jobs/FillGlobalStorageJob.cpp b/src/modules/partition/jobs/FillGlobalStorageJob.cpp
-index 0f97f82cf..8c604899b 100644
+index ef298379d..da002a35c 100644
 --- a/src/modules/partition/jobs/FillGlobalStorageJob.cpp
 +++ b/src/modules/partition/jobs/FillGlobalStorageJob.cpp
-@@ -294,6 +294,21 @@ FillGlobalStorageJob::prettyDescription() const
+@@ -293,6 +293,20 @@ FillGlobalStorageJob::prettyDescription() const
                      }
                  }
              }
-+            // the summary otherwise never says the root is LUKS-encrypted
 +            if ( mountPoint == QStringLiteral( "/" ) && partitionMap.contains( QStringLiteral( "luksMapperName" ) ) )
 +            {
 +                if ( partitionMap.value( QStringLiteral( "luksTpm2" ) ).toBool() )

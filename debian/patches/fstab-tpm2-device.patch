@@ -1,6 +1,5 @@
 Description: Add tpm2-device=auto for partitions with a TPM2 token
- A partition marked luksTpm2 gets tpm2-device=auto in its crypttab
- options, so it unlocks with the TPM2 token and asks for its PIN. A swap
+ A partition marked luksTpm2 gets tpm2-device=auto in crypttab. A swap
  also gets x-initrd.attach, so the initramfs opens it for resume.
  .
 Author: Kel Modderman <kelvmod@gmail.com>
@@ -8,14 +7,14 @@ Forwarded: not-yet
 Last-Update: 2026-12-02
 ---
 diff --git a/src/modules/fstab/main.py b/src/modules/fstab/main.py
-index bd7ae77c3..9b73fa1bb 100755
+index bd7ae77c3..174f9238d 100755
 --- a/src/modules/fstab/main.py
 +++ b/src/modules/fstab/main.py
 @@ -173,6 +173,11 @@ class FstabGenerator(object):
                  password = "none"
                  crypttab_options = ""
  
-+        # unlocked with its TPM2 token (lukstpm2); dracut takes swap into the initramfs only with x-initrd.attach
++        # dracut takes a swap into the initramfs only with x-initrd.attach
 +        if partition.get("luksTpm2"):
 +            extra = ["tpm2-device=auto"] + (["x-initrd.attach"] if partition.get("fs") == "linuxswap" else [])
 +            crypttab_options = ",".join(o for o in [crypttab_options] + extra if o)

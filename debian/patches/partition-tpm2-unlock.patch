@@ -1,29 +1,15 @@
 Description: Offer unlocking with the TPM and a PIN
- With tpm2Unlock in partition.conf, the encrypt widget offers "Unlock
- with the TPM and a PIN" below the passphrase for the guided choices
- (erase, replace, alongside), with a PIN and its confirmation. It is
- offered only for LUKS2, on EFI, with a TPM 2.0 present, not for ZFS, and
- when the EFI bootloader leaves unlocking to the initramfs: not grub or
- sb-shim, resolved from efiBootLoader and efiBootLoaderVar as in
- luksbootkeyfile.conf. With more than one encrypted partition, it also
- needs 1 GiB of RAM for each plus 2 GiB, the memory lukstpm2 stretches
- the PIN with. The offer is resolved when a choice is applied and again
- when the page is activated, as the page is set up before a bootloader
- chooser has run. The passphrase stays required, as the way in when the
- TPM cannot unlock. The new partition.conf keys are tpm2Unlock,
- tpm2PinMinLength, efiBootLoader and efiBootLoaderVar.
+ With tpm2Unlock set, the guided choices offer "Unlock with the TPM and a
+ PIN" below the passphrase, for LUKS2 on EFI with a TPM 2.0, not ZFS, and
+ an EFI bootloader other than grub or sb-shim (efiBootLoader,
+ efiBootLoaderVar). With more than one encrypted partition it also needs
+ 1 GiB of RAM for each plus 2 GiB. The offer is checked again when the
+ page is shown, as the bootloader may be chosen after the page is set up.
  .
- ChoicePage stores the choice as luksTpm2 in global storage and the PIN,
- obscured, as luksTpm2Pin, beside luksPassphrase; FillGlobalStorageJob
- sets luksTpm2 on each LUKS partition this install formats, for the fstab
- and lukstpm2 modules. Leaving through manual partitioning drops both, so
- an abandoned choice does not reach a manual root. The offer and PIN
- rules are in core/Tpm2 with their own test.
- .
- ChoicePage now sets the encrypt widget's filesystem for every choice,
- not only when there is a filesystem combo, so its ZFS checks see the
- filesystem the layout uses; for the passphrase that only changes an icon
- and its tooltip.
+ Each LUKS partition the install formats is marked luksTpm2, and the PIN
+ goes in global storage, obscured. Manual partitioning drops both. The
+ encrypt widget now gets the filesystem for every choice, so its ZFS
+ check sees the one in use.
  .
 Author: Kel Modderman <kelvmod@gmail.com>
 Forwarded: not-yet
@@ -107,19 +93,14 @@ index b2f88789a..d4b783df4 100644
  
      {
 diff --git a/src/modules/partition/Config.h b/src/modules/partition/Config.h
-index d2dfec64d..6aa244820 100644
+index d2dfec64d..b9a1b6fef 100644
 --- a/src/modules/partition/Config.h
 +++ b/src/modules/partition/Config.h
-@@ -178,6 +178,16 @@ public:
+@@ -178,6 +178,11 @@ public:
      /// @brief If zfs encryption should be allowed
      bool allowZfsEncryption() const { return m_allowZfsEncryption; }
  
-+    /** @brief Is "Unlock with the TPM and a PIN" offered?
-+     *
-+     * Needs tpm2Unlock in the config, LUKS2, EFI, a TPM 2.0, an EFI
-+     * bootloader that leaves unlocking to the initramfs, and the memory
-+     * to stretch the PIN for each encrypted partition.
-+     */
++    /// @brief Is "Unlock with the TPM and a PIN" offered? See Tpm2::isUnlockOffered()
 +    bool isTpm2UnlockOffered() const;
 +    /// @brief The shortest PIN accepted for the TPM2 token
 +    int tpm2PinMinLength() const { return m_tpm2PinMinLength; }
@@ -127,7 +108,7 @@ index d2dfec64d..6aa244820 100644
      bool isLVMEnabled() const { return m_isLVMEnabled; }
  
      /** @brief A list of names that can follow /dev/mapper/ that must not be closed
-@@ -222,6 +232,11 @@ private:
+@@ -222,6 +227,11 @@ private:
      bool m_allowManualPartitioning = true;
      bool m_preCheckEncryption = false;
      bool m_showNotEncryptedBootMessage = true;
@@ -140,14 +121,13 @@ index d2dfec64d..6aa244820 100644
      QStringList m_essentialMounts;
  };
 diff --git a/src/modules/partition/PartitionViewStep.cpp b/src/modules/partition/PartitionViewStep.cpp
-index f19d90622..5a5e399c0 100644
+index f19d90622..c2045e81d 100644
 --- a/src/modules/partition/PartitionViewStep.cpp
 +++ b/src/modules/partition/PartitionViewStep.cpp
-@@ -465,6 +465,12 @@ PartitionViewStep::onActivate()
+@@ -465,6 +465,11 @@ PartitionViewStep::onActivate()
  {
      m_config->fillGSSecondaryConfiguration();
  
-+    // the bootloader may have been chosen since the choice page was set up
 +    if ( m_widget->currentWidget() == m_choicePage )
 +    {
 +        m_choicePage->refreshTpm2Offer();
@@ -156,7 +136,7 @@ index f19d90622..5a5e399c0 100644
      // if we're coming back to PVS from the next VS
      if ( m_widget->currentWidget() == m_choicePage && m_config->installChoice() == Config::InstallChoice::Alongside )
      {
-@@ -688,6 +694,13 @@ PartitionViewStep::onLeave()
+@@ -688,6 +693,13 @@ PartitionViewStep::onLeave()
          return;
      }
  
@@ -172,10 +152,10 @@ index f19d90622..5a5e399c0 100644
      const QString startList = QStringLiteral( "<br/><br/><ul>" );
 diff --git a/src/modules/partition/core/Tpm2.cpp b/src/modules/partition/core/Tpm2.cpp
 new file mode 100644
-index 000000000..8c479385e
+index 000000000..e06fa4893
 --- /dev/null
 +++ b/src/modules/partition/core/Tpm2.cpp
-@@ -0,0 +1,75 @@
+@@ -0,0 +1,80 @@
 +/* === This file is part of Calamares - <https://calamares.io> ===
 + *
 + *   SPDX-FileCopyrightText: 2026 Kel Modderman <kelvmod@gmail.com>
@@ -235,6 +215,11 @@ index 000000000..8c479385e
 +PinState
 +checkPin( const QString& pin, const QString& confirm, const QString& passphrase, int minLength )
 +{
++    // lukstpm2 passes both on stdin, one line each
++    if ( pin.contains( '\n' ) || passphrase.contains( '\n' ) )
++    {
++        return PinState::LineBreak;
++    }
 +    if ( pin.length() < minLength )
 +    {
 +        return PinState::TooShort;
@@ -253,10 +238,10 @@ index 000000000..8c479385e
 +}  // namespace Tpm2
 diff --git a/src/modules/partition/core/Tpm2.h b/src/modules/partition/core/Tpm2.h
 new file mode 100644
-index 000000000..3243a72c1
+index 000000000..74cc43bed
 --- /dev/null
 +++ b/src/modules/partition/core/Tpm2.h
-@@ -0,0 +1,64 @@
+@@ -0,0 +1,51 @@
 +/* === This file is part of Calamares - <https://calamares.io> ===
 + *
 + *   SPDX-FileCopyrightText: 2026 Kel Modderman <kelvmod@gmail.com>
@@ -266,11 +251,7 @@ index 000000000..3243a72c1
 + *
 + */
 +
-+/** @brief Unlocking an encrypted root with a TPM2 token and a PIN
-+ *
-+ * The partition module offers it, the fstab module puts tpm2-device=auto
-+ * in crypttab and the lukstpm2 module enrols the token.
-+ */
++/// @brief Unlocking LUKS with a TPM2 token and a PIN: offered here, set up by fstab and lukstpm2
 +
 +#ifndef PARTITION_CORE_TPM2_H
 +#define PARTITION_CORE_TPM2_H
@@ -283,20 +264,10 @@ index 000000000..3243a72c1
 +/// @brief Is there a TPM 2.0 the kernel exposes through a resource manager?
 +bool isTpm2Present();
 +
-+/** @brief The EFI bootloader, as the bootloader module resolves it
-+ *
-+ * GS[@p efiBootLoaderVar] when it is set in global storage, else
-+ * @p efiBootLoader.
-+ */
++/// @brief The EFI bootloader: GS[@p efiBootLoaderVar] when set, else @p efiBootLoader
 +QString efiBootLoader( const QString& efiBootLoader, const QString& efiBootLoaderVar );
 +
-+/** @brief Is "Unlock with the TPM and a PIN" offered?
-+ *
-+ * Only when enabled in the configuration, for LUKS2 (systemd's tokens live
-+ * in its header), on EFI, with an EFI bootloader that leaves unlocking to
-+ * the initramfs (not grub or sb-shim, which unlock LUKS themselves), with
-+ * a TPM 2.0 present, and with @p enoughMemory (see hasMemoryFor()).
-+ */
++/// @brief Is "Unlock with the TPM and a PIN" offered? Every flag true, and @p bootLoader set but not grub or sb-shim
 +bool isUnlockOffered( bool enabled,
 +                      bool isLuks2,
 +                      bool isEfi,
@@ -312,7 +283,8 @@ index 000000000..3243a72c1
 +    Ok,
 +    TooShort,
 +    Mismatch,
-+    SameAsPassphrase
++    SameAsPassphrase,
++    LineBreak
 +};
 +
 +/// @brief Checks a PIN and its confirmation against the rules
@@ -322,7 +294,7 @@ index 000000000..3243a72c1
 +
 +#endif
 diff --git a/src/modules/partition/gui/ChoicePage.cpp b/src/modules/partition/gui/ChoicePage.cpp
-index 382c1a7a2..d97699090 100644
+index 382c1a7a2..afe0c9508 100644
 --- a/src/modules/partition/gui/ChoicePage.cpp
 +++ b/src/modules/partition/gui/ChoicePage.cpp
 @@ -456,19 +456,41 @@ ChoicePage::continueApplyDeviceChoice()
@@ -371,11 +343,10 @@ index 382c1a7a2..d97699090 100644
      }
  
      Device* currd = selectedDevice();
-@@ -696,6 +718,10 @@ ChoicePage::onLeave()
+@@ -696,6 +718,9 @@ ChoicePage::onLeave()
      const QString storedLuksPassphrase
          = useLuksPassphrase ? Calamares::String::obscure( m_encryptWidget->passphrase() ) : QString();
      gs->insert( "luksPassphrase", storedLuksPassphrase );
-+    // the root's TPM2 token, for fstab and lukstpm2
 +    const bool useTpm2 = useLuksPassphrase && m_encryptWidget->tpm2Requested();
 +    gs->insert( "luksTpm2", useTpm2 );
 +    gs->insert( "luksTpm2Pin", useTpm2 ? Calamares::String::obscure( m_encryptWidget->tpm2Pin() ) : QString() );
@@ -383,27 +354,21 @@ index 382c1a7a2..d97699090 100644
      if ( m_config->installChoice() == InstallChoice::Alongside )
      {
 diff --git a/src/modules/partition/gui/ChoicePage.h b/src/modules/partition/gui/ChoicePage.h
-index 6a777e20d..823cd5ca6 100644
+index 6a777e20d..1e35d7fbd 100644
 --- a/src/modules/partition/gui/ChoicePage.h
 +++ b/src/modules/partition/gui/ChoicePage.h
-@@ -85,6 +85,15 @@ public:
+@@ -85,6 +85,9 @@ public:
       */
      void applyActionChoice( Config::InstallChoice choice );
  
-+    /**
-+     * @brief Resolves "Unlock with the TPM and a PIN" again
-+     *
-+     * The bootloader can be chosen on a page after this one was set up;
-+     * if the offer changes the encryption state, the choice is applied
-+     * again so the layout matches.
-+     */
++    /// @brief Resolves "Unlock with the TPM and a PIN" again
 +    void refreshTpm2Offer();
 +
      int lastSelectedDeviceIndex();
      void setLastSelectedDeviceIndex( int index );
  
 diff --git a/src/modules/partition/gui/EncryptWidget.cpp b/src/modules/partition/gui/EncryptWidget.cpp
-index 58c1f5143..7726ea135 100644
+index 58c1f5143..39c296bc6 100644
 --- a/src/modules/partition/gui/EncryptWidget.cpp
 +++ b/src/modules/partition/gui/EncryptWidget.cpp
 @@ -13,10 +13,14 @@
@@ -448,7 +413,7 @@ index 58c1f5143..7726ea135 100644
  }
  
  EncryptWidget::Encryption
-@@ -107,6 +121,18 @@ EncryptWidget::state() const
+@@ -107,6 +121,19 @@ EncryptWidget::state() const
               && m_ui->m_passphraseLineEdit->text() == m_ui->m_confirmLineEdit->text() )
          {
              newState = Encryption::Confirmed;
@@ -459,7 +424,8 @@ index 58c1f5143..7726ea135 100644
 +                                                 m_ui->m_passphraseLineEdit->text(),
 +                                                 m_tpm2PinMinLength );
 +                // a PIN that is the passphrase only gets a warning
-+                if ( pin == Tpm2::PinState::TooShort || pin == Tpm2::PinState::Mismatch )
++                if ( pin == Tpm2::PinState::TooShort || pin == Tpm2::PinState::Mismatch
++                     || pin == Tpm2::PinState::LineBreak )
 +                {
 +                    newState = Encryption::Unconfirmed;
 +                }
@@ -467,7 +433,7 @@ index 58c1f5143..7726ea135 100644
          }
          else
          {
-@@ -137,6 +163,57 @@ EncryptWidget::passphrase() const
+@@ -137,6 +164,57 @@ EncryptWidget::passphrase() const
      return QString();
  }
  
@@ -525,7 +491,7 @@ index 58c1f5143..7726ea135 100644
  void
  EncryptWidget::retranslate()
  {
-@@ -183,6 +260,34 @@ EncryptWidget::updateState( const bool notify )
+@@ -183,6 +261,38 @@ EncryptWidget::updateState( const bool notify )
          }
      }
  
@@ -549,6 +515,10 @@ index 58c1f5143..7726ea135 100644
 +            applyPixmap( m_ui->m_pinIconLabel, Calamares::StatusError );
 +            m_ui->m_pinIconLabel->setToolTip( tr( "Please enter the same PIN in both boxes.", "@tooltip" ) );
 +            break;
++        case Tpm2::PinState::LineBreak:
++            applyPixmap( m_ui->m_pinIconLabel, Calamares::StatusError );
++            m_ui->m_pinIconLabel->setToolTip( tr( "The passphrase and PIN cannot contain a line break.", "@tooltip" ) );
++            break;
 +        case Tpm2::PinState::SameAsPassphrase:
 +            applyPixmap( m_ui->m_pinIconLabel, Calamares::StatusWarning );
 +            m_ui->m_pinIconLabel->setToolTip(
@@ -560,7 +530,7 @@ index 58c1f5143..7726ea135 100644
      Encryption newState = state();
  
      m_state = newState;
-@@ -213,14 +318,32 @@ EncryptWidget::onCheckBoxStateChanged( Calamares::checkBoxStateType checked )
+@@ -213,14 +323,32 @@ EncryptWidget::onCheckBoxStateChanged( Calamares::checkBoxStateType checked )
      m_ui->m_passphraseLineEdit->clear();
      m_ui->m_confirmLineEdit->clear();
      m_ui->m_iconLabel->clear();
@@ -594,18 +564,14 @@ index 58c1f5143..7726ea135 100644
      {
          updateState( false );
 diff --git a/src/modules/partition/gui/EncryptWidget.h b/src/modules/partition/gui/EncryptWidget.h
-index 6f3db7532..4fcc308d8 100644
+index 6f3db7532..8fc06883f 100644
 --- a/src/modules/partition/gui/EncryptWidget.h
 +++ b/src/modules/partition/gui/EncryptWidget.h
-@@ -53,6 +53,17 @@ public:
+@@ -53,6 +53,13 @@ public:
  
      QString passphrase() const;
  
-+    /** @brief Offer "Unlock with the TPM and a PIN" below the passphrase
-+     *
-+     * The row stays hidden unless @p offered; a PIN needs at least
-+     * @p pinMinLength characters.
-+     */
++    /// @brief Allows "Unlock with the TPM and a PIN" if @p offered; a PIN needs at least @p pinMinLength characters
 +    void setTpm2Offered( bool offered, int pinMinLength );
 +    /// @brief Was a TPM2 token asked for, with a good PIN?
 +    bool tpm2Requested() const;
@@ -615,7 +581,7 @@ index 6f3db7532..4fcc308d8 100644
      void retranslate();
  
  signals:
-@@ -62,11 +73,17 @@ private:
+@@ -62,11 +69,17 @@ private:
      void updateState( const bool notify = true );
      void onPassphraseEdited();
      void onCheckBoxStateChanged( Calamares::checkBoxStateType checked );
@@ -731,14 +697,13 @@ index 24d63b5a3..2f6f091a3 100644
   </widget>
   <resources/>
 diff --git a/src/modules/partition/jobs/FillGlobalStorageJob.cpp b/src/modules/partition/jobs/FillGlobalStorageJob.cpp
-index 357c1e210..0f97f82cf 100644
+index 357c1e210..ef298379d 100644
 --- a/src/modules/partition/jobs/FillGlobalStorageJob.cpp
 +++ b/src/modules/partition/jobs/FillGlobalStorageJob.cpp
-@@ -134,6 +134,13 @@ mapForPartition( Partition* partition, const QString& uuid )
+@@ -134,6 +134,12 @@ mapForPartition( Partition* partition, const QString& uuid )
              map[ "luksUuid" ] = getLuksUuid( partition->partitionPath() );
              map[ "luksPassphrase" ] = luksFs->passphrase();
              deb << TR( "luksMapperName:", map[ "luksMapperName" ].toString() );
-+            // lukstpm2 enrols each one this install formats
 +            const auto* gs = Calamares::JobQueue::instanceGlobalStorage();
 +            if ( gs && gs->value( QStringLiteral( "luksTpm2" ) ).toBool() && PartitionInfo::format( partition ) )
 +            {
@@ -823,10 +788,10 @@ index 3418859c4..fd741316e 100644
 +)
 diff --git a/src/modules/partition/tests/Tpm2Tests.cpp b/src/modules/partition/tests/Tpm2Tests.cpp
 new file mode 100644
-index 000000000..565d8bb28
+index 000000000..2a86ec020
 --- /dev/null
 +++ b/src/modules/partition/tests/Tpm2Tests.cpp
-@@ -0,0 +1,154 @@
+@@ -0,0 +1,164 @@
 +/* === This file is part of Calamares - <https://calamares.io> ===
 + *
 + *   SPDX-FileCopyrightText: 2026 Kel Modderman <kelvmod@gmail.com>
@@ -861,6 +826,7 @@ index 000000000..565d8bb28
 +    void testEfiBootLoader();
 +    void testPin_data();
 +    void testPin();
++    void testPinLineBreak();
 +};
 +
 +void
@@ -974,6 +940,15 @@ index 000000000..565d8bb28
 +    QFETCH( int, state );
 +
 +    QCOMPARE( int( Tpm2::checkPin( pin, confirm, QStringLiteral( "secret" ), 4 ) ), state );
++}
++
++void
++Tpm2Tests::testPinLineBreak()
++{
++    const QString pin = QStringLiteral( "12\n34" );
++    const QString ok = QStringLiteral( "1234" );
++    QCOMPARE( int( Tpm2::checkPin( pin, pin, QStringLiteral( "secret" ), 4 ) ), int( Tpm2::PinState::LineBreak ) );
++    QCOMPARE( int( Tpm2::checkPin( ok, ok, QStringLiteral( "se\ncret" ), 4 ) ), int( Tpm2::PinState::LineBreak ) );
 +}
 +
 +QTEST_GUILESS_MAIN( Tpm2Tests )
