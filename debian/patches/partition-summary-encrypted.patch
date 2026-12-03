@@ -3,8 +3,8 @@ Description: Say on the summary that the root is encrypted, and how
  ZFS root, or one on an encrypted LVM PV, gets no line.
  .
 Author: Kel Modderman <kelvmod@gmail.com>
-Forwarded: not-yet
-Last-Update: 2026-12-03
+Forwarded: https://codeberg.org/Calamares/calamares/pulls/2556
+Last-Update: 2026-12-04
 ---
 diff --git a/src/modules/partition/jobs/FillGlobalStorageJob.cpp b/src/modules/partition/jobs/FillGlobalStorageJob.cpp
 index ef298379d..da002a35c 100644

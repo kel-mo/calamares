@@ -8,8 +8,9 @@ Description: Only use the key file if there is one
  Check for the key file in the target, as fstab does for crypttab, and
  leave the key out without it, so dmcrypt asks for the passphrase.
 Author: Kel Modderman <kelvmod@gmail.com>
-Forwarded: not-yet
-Last-Update: 2026-11-29
+Forwarded: https://codeberg.org/Calamares/calamares/pulls/2551
+Applied-Upstream: https://codeberg.org/Calamares/calamares/commit/bc4e4c31779bf7ecae8acda8bb435bbb6029a618
+Last-Update: 2026-12-04
 ---
 diff --git a/src/modules/openrcdmcryptcfg/main.py b/src/modules/openrcdmcryptcfg/main.py
 index 06f21da4b..7dbfb11c1 100644
