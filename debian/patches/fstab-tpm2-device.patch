@@ -3,8 +3,8 @@ Description: Add tpm2-device=auto for partitions with a TPM2 token
  also gets x-initrd.attach, so the initramfs opens it for resume.
  .
 Author: Kel Modderman <kelvmod@gmail.com>
-Forwarded: not-yet
-Last-Update: 2026-12-02
+Forwarded: https://codeberg.org/Calamares/calamares/pulls/2556
+Last-Update: 2026-12-04
 ---
 diff --git a/src/modules/fstab/main.py b/src/modules/fstab/main.py
 index bd7ae77c3..174f9238d 100755

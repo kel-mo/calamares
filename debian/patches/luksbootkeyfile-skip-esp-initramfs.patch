@@ -23,8 +23,9 @@ Description: Skip the key file when the initramfs is on the ESP
  .
  Without either key, or on BIOS systems, nothing changes.
 Author: Kel Modderman <kelvmod@gmail.com>
-Forwarded: not-yet
-Last-Update: 2026-11-29
+Forwarded: https://codeberg.org/Calamares/calamares/pulls/2551
+Applied-Upstream: https://codeberg.org/Calamares/calamares/commit/198a15b0e1409900b0471c96b9fae253448ec041
+Last-Update: 2026-12-04
 ---
 diff --git a/src/modules/luksbootkeyfile/LuksBootKeyFileJob.cpp b/src/modules/luksbootkeyfile/LuksBootKeyFileJob.cpp
 index 620957d27..463f38cc7 100644

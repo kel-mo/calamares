@@ -14,8 +14,8 @@ Description: Unmount in reverse mount table order, so stacked mounts come off
  /boot/efi.
  .
 Author: Kel Modderman <kelvmod@gmail.com>
-Forwarded: not-yet
-Last-Update: 2026-12-01
+Forwarded: https://codeberg.org/Calamares/calamares/pulls/2552
+Last-Update: 2026-12-04
 ---
 diff --git a/src/libcalamares/partition/Mount.cpp b/src/libcalamares/partition/Mount.cpp
 index 03b776f4b..1e9221de7 100644

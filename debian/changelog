@@ -22,6 +22,14 @@ calamares (3.4.3-2) unstable; urgency=medium
 
  -- Sandro Knauß <hefee@debian.org>  Tue, 08 Dec 2026 19:32:18 +0100
 
+calamares (3.4.3-1.11) UNRELEASED; urgency=medium
+
+  * Non-maintainer upload.
+  * Point each patch at its upstream pull request; the key file patches
+    are merged upstream.
+
+ -- Kel Modderman <kelvmod@gmail.com>  Fri, 04 Dec 2026 04:54:43 +1000
+
 calamares (3.4.3-1.10) unstable; urgency=medium
 
   * Non-maintainer upload.

@@ -12,8 +12,8 @@ Description: Offer unlocking with the TPM and a PIN
  check sees the one in use.
  .
 Author: Kel Modderman <kelvmod@gmail.com>
-Forwarded: not-yet
-Last-Update: 2026-12-03
+Forwarded: https://codeberg.org/Calamares/calamares/pulls/2556
+Last-Update: 2026-12-04
 ---
 diff --git a/src/modules/partition/CMakeLists.txt b/src/modules/partition/CMakeLists.txt
 index b5185bcea..7aaffa056 100644

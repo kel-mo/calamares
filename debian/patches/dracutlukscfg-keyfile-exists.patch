@@ -14,8 +14,9 @@ Description: Only install the key file if there is one
  The module had no tests, so add one for the key file, no key file and
  unencrypted /boot cases.
 Author: Kel Modderman <kelvmod@gmail.com>
-Forwarded: not-yet
-Last-Update: 2026-11-29
+Forwarded: https://codeberg.org/Calamares/calamares/pulls/2551
+Applied-Upstream: https://codeberg.org/Calamares/calamares/commit/60cdaddb9becdf8e680e0e3c50e048627b29f67f
+Last-Update: 2026-12-04
 ---
 diff --git a/src/modules/dracutlukscfg/CMakeLists.txt b/src/modules/dracutlukscfg/CMakeLists.txt
 index 85efccc0c..1f65edf0a 100644
