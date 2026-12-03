@@ -4,13 +4,13 @@ Description: Say on the summary that the root is encrypted, and how
  .
 Author: Kel Modderman <kelvmod@gmail.com>
 Forwarded: not-yet
-Last-Update: 2026-12-02
+Last-Update: 2026-12-03
 ---
 diff --git a/src/modules/partition/jobs/FillGlobalStorageJob.cpp b/src/modules/partition/jobs/FillGlobalStorageJob.cpp
-index d0258ef89..70fdcee02 100644
+index ef298379d..da002a35c 100644
 --- a/src/modules/partition/jobs/FillGlobalStorageJob.cpp
 +++ b/src/modules/partition/jobs/FillGlobalStorageJob.cpp
-@@ -297,6 +297,20 @@ FillGlobalStorageJob::prettyDescription() const
+@@ -293,6 +293,20 @@ FillGlobalStorageJob::prettyDescription() const
                      }
                  }
              }
