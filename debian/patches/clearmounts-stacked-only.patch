@@ -1,0 +1,262 @@
+Description: Only clear what is stacked on the device being cleared
+ ClearMountsJob closed every /dev/mapper entry and unmounted every LVM
+ logical volume on the system, whatever device it was for: erasing one
+ disk unmounted and closed LUKS and LVM volumes on another disk. It now
+ walks sysfs from the device, or from a volume group's logical volumes,
+ through partitions and holders, and only unmounts, closes or
+ deactivates what it finds there. Volume groups are matched by their
+ physical volumes' devices instead of a substring of the device name.
+ .
+Author: Kel Modderman <kelvmod@gmail.com>
+Forwarded: not-yet
+Last-Update: 2026-12-05
+---
+diff --git a/src/modules/partition/jobs/ClearMountsJob.cpp b/src/modules/partition/jobs/ClearMountsJob.cpp
+index b4ebfebf4..0dbb2c82b 100644
+--- a/src/modules/partition/jobs/ClearMountsJob.cpp
++++ b/src/modules/partition/jobs/ClearMountsJob.cpp
+@@ -191,8 +191,83 @@ getLVMVolumes()
+     }
+     return QStringList();
+ }
++
++/** @brief Kernel names of the block devices stacked on @p deviceNode
++ *
++ * The device itself, or for an LVM volume group (which has no block
++ * device of its own) its active logical volumes; then, recursively, the
++ * partitions of each and everything sysfs lists as holding them: LUKS
++ * mappings, logical volumes on a physical volume, and so on. Only these
++ * are freed for @p deviceNode, so devices on other disks are left alone.
++ *
++ * @p sysRoot and @p devRoot are for testing.
++ */
++STATICTEST QSet< QString >
++getStackedDevices( const QString& deviceNode,
++                   const QString& sysRoot = QStringLiteral( "/sys" ),
++                   const QString& devRoot = QStringLiteral( "/dev" ) )
++{
++    const QString classBlock = sysRoot + QStringLiteral( "/class/block/" );
++    const QString name = QFileInfo( deviceNode ).fileName();
++    if ( name.isEmpty() )
++    {
++        return { };
++    }
++    QStringList todo;
++    if ( QFileInfo::exists( classBlock + name ) )
++    {
++        todo << name;
++    }
++    else
++    {
++        const QDir vg( devRoot + '/' + name );
++        for ( const QFileInfo& lv : vg.entryInfoList( QDir::Files | QDir::System | QDir::NoDotAndDotDot ) )
++        {
++            todo << QFileInfo( lv.canonicalFilePath() ).fileName();
++        }
++    }
++
++    QSet< QString > stacked;
++    while ( !todo.isEmpty() )
++    {
++        const QString n = todo.takeFirst();
++        if ( n.isEmpty() || stacked.contains( n ) )
++        {
++            continue;
++        }
++        stacked.insert( n );
++        const QDir dir( classBlock + n );
++        for ( const QString& child : dir.entryList( QDir::Dirs | QDir::NoDotAndDotDot ) )
++        {
++            if ( QFileInfo::exists( dir.filePath( child + QStringLiteral( "/partition" ) ) ) )
++            {
++                todo << child;
++            }
++        }
++        todo << QDir( dir.filePath( QStringLiteral( "holders" ) ) )
++                    .entryList( QDir::Dirs | QDir::Files | QDir::System | QDir::NoDotAndDotDot );
++    }
++    return stacked;
++}
++
++///@brief The @p paths whose block device is one of @p stacked
+ STATICTEST QStringList
+-getPVGroups( const QString& deviceName )
++onlyStacked( const QStringList& paths, const QSet< QString >& stacked )
++{
++    QStringList kept;
++    for ( const QString& p : paths )
++    {
++        const QString canonical = QFileInfo( p ).canonicalFilePath();
++        if ( !canonical.isEmpty() && stacked.contains( QFileInfo( canonical ).fileName() ) )
++        {
++            kept.append( p );
++        }
++    }
++    return kept;
++}
++
++STATICTEST QStringList
++getPVGroups( const QSet< QString >& stacked )
+ {
+     QProcess process;
+     // Then we go looking for volume groups that use this device for physical volumes
+@@ -210,7 +285,7 @@ getPVGroups( const QString& deviceName )
+             {
+                 QString pvPath = pvdisplayLine.simplified().split( ' ' ).value( 0 );
+                 QString vgName = pvdisplayLine.simplified().split( ' ' ).value( 1 );
+-                if ( !pvPath.contains( deviceName ) )
++                if ( onlyStacked( { pvPath }, stacked ).isEmpty() )
+                 {
+                     continue;
+                 }
+@@ -400,11 +475,15 @@ ClearMountsJob::exec()
+     Calamares::Partition::Syncer s;
+     QList< MessageAndPath > goodNews;
+ 
+-    apply( getCryptoDevices( m_mapperExceptions ), tryCryptoClose, goodNews );
+-    apply( getLVMVolumes(), tryUmount, goodNews );
+-    apply( getPVGroups( deviceName ), tryVGDisable, goodNews );
++    // Before anything is closed: closing a device takes it out of sysfs
++    const QSet< QString > stacked = getStackedDevices( m_deviceNode );
++    cDebug() << "Devices stacked on" << m_deviceNode << stacked;
++
++    apply( onlyStacked( getCryptoDevices( m_mapperExceptions ), stacked ), tryCryptoClose, goodNews );
++    apply( onlyStacked( getLVMVolumes(), stacked ), tryUmount, goodNews );
++    apply( getPVGroups( stacked ), tryVGDisable, goodNews );
+ 
+-    apply( getCryptoDevices( m_mapperExceptions ), tryCryptoClose, goodNews );
++    apply( onlyStacked( getCryptoDevices( m_mapperExceptions ), stacked ), tryCryptoClose, goodNews );
+     apply( getPartitionsForDevice( deviceName ), tryUmount, goodNews );
+     apply( getSwapsForDevice( m_deviceNode ), tryClearSwap, goodNews );
+ 
+diff --git a/src/modules/partition/jobs/ClearMountsJob.h b/src/modules/partition/jobs/ClearMountsJob.h
+index 44fc81590..887ae9479 100644
+--- a/src/modules/partition/jobs/ClearMountsJob.h
++++ b/src/modules/partition/jobs/ClearMountsJob.h
+@@ -22,10 +22,11 @@ class Device;
+  * - swap on the device is disabled and cleared
+  * - physical volumes for LVM on the device are disabled
+  *
+- * In addition, regardless of device:
++ * In addition, for whatever is stacked on the device (sysfs holders):
+  * - almost all(*) /dev/mapper entries (crypto / LUKS, also LVM) are closed
+- * - all logical volumes for LVM are unmounted
+- * Exceptions to "all /dev/mapper" may be configured through
++ * - logical volumes for LVM are unmounted
++ * Devices on other disks are left alone.
++ * Exceptions to the /dev/mapper entries may be configured through
+  * the setMapperExceptions() method. Pass in names of mapper
+  * files that should not be closed (e.g. "myvg-mylv").
+  *
+diff --git a/src/modules/partition/tests/ClearMountsJobTests.cpp b/src/modules/partition/tests/ClearMountsJobTests.cpp
+index 17565e756..c7b14daa8 100644
+--- a/src/modules/partition/tests/ClearMountsJobTests.cpp
++++ b/src/modules/partition/tests/ClearMountsJobTests.cpp
+@@ -11,6 +11,7 @@
+ 
+ #include "utils/Logger.h"
+ 
++#include <QTemporaryDir>
+ #include <QtTest/QtTest>
+ 
+ QTEST_GUILESS_MAIN( ClearMountsJobTests )
+@@ -18,6 +19,8 @@ QTEST_GUILESS_MAIN( ClearMountsJobTests )
+ 
+ /* Not exactly public API */
+ QStringList getPartitionsForDevice( const QString& deviceName );
++QSet< QString > getStackedDevices( const QString& deviceNode, const QString& sysRoot, const QString& devRoot );
++QStringList onlyStacked( const QStringList& paths, const QSet< QString >& stacked );
+ 
+ /* At one point, the partitions-list was read from /proc/partitions by
+  * running awk and grep, as below. Check that the current implementation
+@@ -66,3 +69,78 @@ ClearMountsJobTests::testFindPartitions()
+ 
+     QCOMPARE( partitions, other_part );
+ }
++
++void
++ClearMountsJobTests::testStackedDevices()
++{
++    QTemporaryDir root;
++    QVERIFY( root.isValid() );
++    const QString sys = root.filePath( "sys" );
++    const QString dev = root.filePath( "dev" );
++    const QString block = sys + "/class/block/";
++    const QString mapper = dev + "/mapper/";
++
++    // As in sysfs: a partition is a directory under its device with a
++    // partition file, a holder a link to the holding device's directory.
++    for ( const char* d : { "vda",
++                            "vda1",
++                            "vda2",
++                            "vdb",
++                            "vdb1",
++                            "vdc",
++                            "md127",
++                            "md127p1",
++                            "dm-0",
++                            "dm-1",
++                            "dm-2",
++                            "dm-3",
++                            "dm-4",
++                            "dm-5",
++                            "dm-6" } )
++    {
++        QVERIFY( QDir().mkpath( block + d + "/holders" ) );
++    }
++    const char* partitions[][ 2 ] = { { "vda", "vda1" }, { "vda", "vda2" }, { "vdb", "vdb1" }, { "md127", "md127p1" } };
++    for ( const auto& p : partitions )
++    {
++        QVERIFY( QDir().mkpath( block + p[ 0 ] + '/' + p[ 1 ] ) );
++        QFile f( block + p[ 0 ] + '/' + p[ 1 ] + "/partition" );
++        QVERIFY( f.open( QFile::WriteOnly ) );
++    }
++    // vda1 holds a LUKS mapping (dm-0), an LVM physical volume with two
++    // logical volumes (dm-1, dm-2); dm-2 holds another LUKS mapping (dm-3).
++    // vda2 is a RAID member of md127, whose partition holds dm-6.
++    // vdb1 and the unpartitioned vdc hold one mapping each.
++    const char* holders[][ 2 ] = { { "vda1", "dm-0" },  { "dm-0", "dm-1" },    { "dm-0", "dm-2" }, { "dm-2", "dm-3" },
++                                   { "vda2", "md127" }, { "md127p1", "dm-6" }, { "vdb1", "dm-4" }, { "vdc", "dm-5" } };
++    for ( const auto& h : holders )
++    {
++        QVERIFY( QFile::link( QString( "../../" ) + h[ 1 ], block + h[ 0 ] + "/holders/" + h[ 1 ] ) );
++    }
++    QVERIFY( QDir().mkpath( dev + "/vg0" ) );
++    QVERIFY( QDir().mkpath( mapper ) );
++    for ( const char* n : { "dm-0", "dm-1", "dm-2", "dm-4" } )
++    {
++        QFile f( dev + '/' + n );
++        QVERIFY( f.open( QFile::WriteOnly ) );
++    }
++    QVERIFY( QFile::link( "../dm-1", dev + "/vg0/lv1" ) );
++    QVERIFY( QFile::link( "../dm-2", dev + "/vg0/lv2" ) );
++    QVERIFY( QFile::link( "../dm-0", mapper + "crypt0" ) );
++    QVERIFY( QFile::link( "../dm-1", mapper + "vg0-lv1" ) );
++    QVERIFY( QFile::link( "../dm-4", mapper + "other" ) );
++
++    const QSet< QString > onVda = getStackedDevices( "/dev/vda", sys, dev );
++    QCOMPARE(
++        onVda,
++        ( QSet< QString > { "vda", "vda1", "vda2", "dm-0", "dm-1", "dm-2", "dm-3", "md127", "md127p1", "dm-6" } ) );
++    QCOMPARE( getStackedDevices( "/dev/vdb", sys, dev ), ( QSet< QString > { "vdb", "vdb1", "dm-4" } ) );
++    QCOMPARE( getStackedDevices( "/dev/vdc", sys, dev ), ( QSet< QString > { "vdc", "dm-5" } ) );
++    QCOMPARE( getStackedDevices( "/dev/vg0", sys, dev ), ( QSet< QString > { "dm-1", "dm-2", "dm-3" } ) );
++    QCOMPARE( getStackedDevices( "/dev/nothere", sys, dev ), QSet< QString >() );
++    QCOMPARE( getStackedDevices( "/dev/", sys, dev ), QSet< QString >() );
++
++    QCOMPARE( onlyStacked( { mapper + "crypt0", mapper + "vg0-lv1", mapper + "other", mapper + "missing", QString() },
++                           onVda ),
++              ( QStringList { mapper + "crypt0", mapper + "vg0-lv1" } ) );
++}
+diff --git a/src/modules/partition/tests/ClearMountsJobTests.h b/src/modules/partition/tests/ClearMountsJobTests.h
+index 4b13fdc3d..32610aa36 100644
+--- a/src/modules/partition/tests/ClearMountsJobTests.h
++++ b/src/modules/partition/tests/ClearMountsJobTests.h
+@@ -20,6 +20,7 @@ public:
+ 
+ private Q_SLOTS:
+     void testFindPartitions();
++    void testStackedDevices();
+ };
+ 
+ #endif
