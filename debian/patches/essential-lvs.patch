@@ -1,0 +1,146 @@
+Description: Name essential LVs as device-mapper does, and keep the ones kept and mounted
+ findEssentialLVs joined the VG and LV names with a '-', but
+ device-mapper doubles every '-' inside them first: VG ubuntu-vg, LV
+ root is ubuntu--vg-root. With a '-' in either name no exception
+ matched, so clearing the disk closed the LUKS volume under the volume
+ group and the install failed to format the LV. It also counted only
+ LVs being formatted, so an LV kept and mounted as / was cleared
+ too (#1920). ClearMountsJob::mapperName builds the name; LVs with a
+ mount point count as well.
+ .
+Author: Kel Modderman <kelvmod@gmail.com>
+Forwarded: not-yet
+Last-Update: 2026-12-05
+---
+diff --git a/src/modules/partition/core/PartitionCoreModule.cpp b/src/modules/partition/core/PartitionCoreModule.cpp
+index 42c817a66..e32a56351 100644
+--- a/src/modules/partition/core/PartitionCoreModule.cpp
++++ b/src/modules/partition/core/PartitionCoreModule.cpp
+@@ -619,24 +619,40 @@ findEssentialLVs( const QList< PartitionCoreModule::DeviceInfo* >& infos )
+             continue;
+         }
+ 
++        // an LV the install formats, or keeps and mounts (#1920)
++        QList< const Partition* > used;
+         for ( const auto& j : std::as_const( info->jobs() ) )
+         {
+             FormatPartitionJob* format = dynamic_cast< FormatPartitionJob* >( j.data() );
+             if ( format )
+             {
+-                // device->deviceNode() is /dev/<vg name>
+-                // partition()->partitionPath() is /dev/<vg name>/<lv>
+-                const auto* partition = format->partition();
+-                const QString partPath = partition->partitionPath();
+-                const QString devicePath = info->device->deviceNode() + '/';
+-                const bool isLvm = partition->roles().has( PartitionRole::Lvm_Lv );
+-                if ( isLvm && partPath.startsWith( devicePath ) )
+-                {
+-                    cDebug() << Logger::SubEntry << partPath
+-                             << "is an essential LV filesystem=" << partition->fileSystem().type();
+-                    QString lvName = partPath.right( partPath.length() - devicePath.length() );
+-                    essentialLV.append( info->device->name() + '-' + lvName );
+-                }
++                used << format->partition();
++            }
++        }
++        for ( auto it = PartitionIterator::begin( info->device.data() );
++              it != PartitionIterator::end( info->device.data() );
++              ++it )
++        {
++            if ( !PartitionInfo::mountPoint( *it ).isEmpty() )
++            {
++                used << *it;
++            }
++        }
++
++        // device->deviceNode() is /dev/<vg name>
++        // partition()->partitionPath() is /dev/<vg name>/<lv>
++        const QString devicePath = info->device->deviceNode() + '/';
++        for ( const auto* partition : std::as_const( used ) )
++        {
++            const QString partPath = partition->partitionPath();
++            const bool isLvm = partition->roles().has( PartitionRole::Lvm_Lv );
++            const QString name
++                = ClearMountsJob::mapperName( info->device->name(), partPath.mid( devicePath.length() ) );
++            if ( isLvm && partPath.startsWith( devicePath ) && !essentialLV.contains( name ) )
++            {
++                cDebug() << Logger::SubEntry << partPath << "is an essential LV, mapper" << name
++                         << "filesystem=" << partition->fileSystem().type();
++                essentialLV.append( name );
+             }
+         }
+     }
+diff --git a/src/modules/partition/jobs/ClearMountsJob.cpp b/src/modules/partition/jobs/ClearMountsJob.cpp
+index 0fd7b206f..b5cc918ed 100644
+--- a/src/modules/partition/jobs/ClearMountsJob.cpp
++++ b/src/modules/partition/jobs/ClearMountsJob.cpp
+@@ -498,6 +498,13 @@ stringify( const QList< MessageAndPath >& news )
+     return l;
+ }
+ 
++QString
++ClearMountsJob::mapperName( const QString& vgName, const QString& lvName )
++{
++    return QString( vgName ).replace( '-', QStringLiteral( "--" ) ) + '-'
++        + QString( lvName ).replace( '-', QStringLiteral( "--" ) );
++}
++
+ ClearMountsJob::ClearMountsJob( Device* device )
+     : Calamares::Job()
+     , m_deviceNode( device->deviceNode() )
+diff --git a/src/modules/partition/jobs/ClearMountsJob.h b/src/modules/partition/jobs/ClearMountsJob.h
+index c7be83638..747a6cbe9 100644
+--- a/src/modules/partition/jobs/ClearMountsJob.h
++++ b/src/modules/partition/jobs/ClearMountsJob.h
+@@ -55,6 +55,13 @@ public:
+     ///@brief Sets the list of exceptions (names) when closing /dev/mapper
+     void setMapperExceptions( const QStringList& names ) { m_mapperExceptions = names; }
+ 
++    /** @brief The /dev/mapper name of logical volume @p lvName in @p vgName
++     *
++     * Device-mapper doubles each '-' in either name, and joins them
++     * with a single '-': VG ubuntu-vg, LV root is ubuntu--vg-root.
++     */
++    static QString mapperName( const QString& vgName, const QString& lvName );
++
+ private:
+     const QString m_deviceNode;
+     QStringList m_mapperExceptions;
+diff --git a/src/modules/partition/tests/ClearMountsJobTests.cpp b/src/modules/partition/tests/ClearMountsJobTests.cpp
+index fbed6621b..97ab2846e 100644
+--- a/src/modules/partition/tests/ClearMountsJobTests.cpp
++++ b/src/modules/partition/tests/ClearMountsJobTests.cpp
+@@ -9,6 +9,8 @@
+ 
+ #include "ClearMountsJobTests.h"
+ 
++#include "jobs/ClearMountsJob.h"
++
+ #include "utils/Logger.h"
+ 
+ #include <QTemporaryDir>
+@@ -159,3 +161,12 @@ ClearMountsJobTests::testStackedDevices()
+     QCOMPARE( getNeededDevices( { }, sys, dev ), QSet< QString >() );
+     QCOMPARE( onVda - needed, ( QSet< QString > { "vda", "vda2", "dm-2", "dm-3", "md127", "md127p1", "dm-6" } ) );
+ }
++
++void
++ClearMountsJobTests::testMapperName()
++{
++    QCOMPARE( ClearMountsJob::mapperName( "datavg", "root" ), QStringLiteral( "datavg-root" ) );
++    QCOMPARE( ClearMountsJob::mapperName( "ubuntu-vg", "root" ), QStringLiteral( "ubuntu--vg-root" ) );
++    QCOMPARE( ClearMountsJob::mapperName( "vg", "swap-1" ), QStringLiteral( "vg-swap--1" ) );
++    QCOMPARE( ClearMountsJob::mapperName( "a-b-c", "d-e" ), QStringLiteral( "a--b--c-d--e" ) );
++}
+diff --git a/src/modules/partition/tests/ClearMountsJobTests.h b/src/modules/partition/tests/ClearMountsJobTests.h
+index 32610aa36..24cd87f7c 100644
+--- a/src/modules/partition/tests/ClearMountsJobTests.h
++++ b/src/modules/partition/tests/ClearMountsJobTests.h
+@@ -21,6 +21,7 @@ public:
+ private Q_SLOTS:
+     void testFindPartitions();
+     void testStackedDevices();
++    void testMapperName();
+ };
+ 
+ #endif
