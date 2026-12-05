@@ -1,0 +1,492 @@
+Description: Enrol a recovery key beside the TPM2 token, and show it once
+ With recoveryKey: true in lukstpm2.conf, the root volume gets a systemd
+ recovery key after its TPM2 token, and every other volume the same key
+ as a password, so one key opens them all when the TPM cannot. The key is
+ read through the Runner's output signal, so it never reaches the log,
+ and is blanked out of any failure text. It goes to global storage,
+ obscured, for the finished page, which shows it on success below the
+ main text, in a fixed font that can be selected, and takes it out of
+ global storage.
+ .
+Author: Kel Modderman <kelvmod@gmail.com>
+Forwarded: not-yet
+Last-Update: 2026-12-05
+---
+diff --git a/src/modules/finished/Config.cpp b/src/modules/finished/Config.cpp
+index f54b20091..6a5159da3 100644
+--- a/src/modules/finished/Config.cpp
++++ b/src/modules/finished/Config.cpp
+@@ -10,8 +10,11 @@
+ #include "Config.h"
+ 
+ #include "Branding.h"
++#include "GlobalStorage.h"
++#include "JobQueue.h"
+ #include "Settings.h"
+ #include "utils/Logger.h"
++#include "utils/String.h"
+ #include "utils/Variant.h"
+ 
+ #include <QProcess>
+@@ -106,6 +109,20 @@ Config::onInstallationFailed( const QString& message, const QString& details )
+     }
+ }
+ 
++void
++Config::takeRecoveryKey()
++{
++    auto* gs = Calamares::JobQueue::instanceGlobalStorage();
++    const QString name = QStringLiteral( "luksRecoveryKey" );
++    if ( !gs || !gs->contains( name ) )
++    {
++        return;
++    }
++    m_recoveryKey = Calamares::String::obscure( gs->value( name ).toString() );
++    gs->remove( name );
++    emit recoveryKeyChanged( m_recoveryKey );
++}
++
+ void
+ Config::doRestart( bool restartAnyway )
+ {
+diff --git a/src/modules/finished/Config.h b/src/modules/finished/Config.h
+index 1349b7445..ed191f0e9 100644
+--- a/src/modules/finished/Config.h
++++ b/src/modules/finished/Config.h
+@@ -28,6 +28,8 @@ class Config : public QObject
+     Q_PROPERTY( QString failureDetails READ failureDetails NOTIFY failureDetailsChanged )
+     Q_PROPERTY( bool failed READ hasFailed NOTIFY failureChanged )
+ 
++    Q_PROPERTY( QString recoveryKey READ recoveryKey NOTIFY recoveryKeyChanged )
++
+ public:
+     Config( QObject* parent = nullptr );
+ 
+@@ -64,6 +66,10 @@ public Q_SLOTS:
+     /// Failure is if any of the failure messages is non-empty
+     bool hasFailed() const { return !m_failureMessage.isEmpty() || !m_failureDetails.isEmpty(); }
+ 
++    QString recoveryKey() const { return m_recoveryKey; }
++    /// @brief Take the recovery key (from lukstpm2) out of global storage
++    void takeRecoveryKey();
++
+     /** @brief Run the restart command, if desired.
+      *
+      * This should generally not be called somewhere during the
+@@ -111,6 +117,7 @@ signals:
+     void failureMessageChanged( const QString& );
+     void failureDetailsChanged( const QString& );
+     void failureChanged( bool );
++    void recoveryKeyChanged( const QString& );
+ 
+ private:
+     // Configuration parts
+@@ -123,6 +130,7 @@ private:
+     bool m_hasFailed = false;
+     QString m_failureMessage;
+     QString m_failureDetails;
++    QString m_recoveryKey;
+ };
+ 
+ const NamedEnumTable< Config::RestartMode >& restartModes();
+diff --git a/src/modules/finished/FinishedPage.cpp b/src/modules/finished/FinishedPage.cpp
+index a31595f91..c34ee981f 100644
+--- a/src/modules/finished/FinishedPage.cpp
++++ b/src/modules/finished/FinishedPage.cpp
+@@ -20,6 +20,7 @@
+ #include "utils/Retranslator.h"
+ 
+ #include <QFocusEvent>
++#include <QFontDatabase>
+ 
+ 
+ FinishedPage::FinishedPage( Config* config, QWidget* parent )
+@@ -31,6 +32,13 @@ FinishedPage::FinishedPage( Config* config, QWidget* parent )
+     ui->mainText->setAlignment( Qt::AlignCenter );
+     ui->mainText->setWordWrap( true );
+     ui->mainText->setOpenExternalLinks( true );
++    ui->recoveryText->setAlignment( Qt::AlignCenter );
++    ui->recoveryText->setWordWrap( true );
++    ui->recoveryKey->setAlignment( Qt::AlignCenter );
++    ui->recoveryKey->setWordWrap( true );
++    ui->recoveryKey->setTextFormat( Qt::PlainText );
++    ui->recoveryKey->setTextInteractionFlags( Qt::TextSelectableByMouse | Qt::TextSelectableByKeyboard );
++    ui->recoveryKey->setFont( QFontDatabase::systemFont( QFontDatabase::FixedFont ) );
+ 
+     connect( config,
+              &Config::restartModeChanged,
+@@ -42,6 +50,13 @@ FinishedPage::FinishedPage( Config* config, QWidget* parent )
+                  ui->restartCheckBox->setEnabled( mode != Mode::Always );
+              } );
+     connect( config, &Config::restartNowWantedChanged, ui->restartCheckBox, &QCheckBox::setChecked );
++    connect( config,
++             &Config::recoveryKeyChanged,
++             [ this ]( const QString& key )
++             {
++                 m_recoveryKey = key;
++                 retranslate();
++             } );
+     connect( ui->restartCheckBox,
+              Calamares::checkBoxStateChangedSignal,
+              [ config ]( Calamares::checkBoxStateType state )
+@@ -70,6 +85,9 @@ FinishedPage::retranslate()
+     const auto* branding = Calamares::Branding::instance();
+ 
+     ui->retranslateUi( this );
++    const bool showKey = !m_failure.has_value() && !m_recoveryKey.isEmpty();
++    ui->recoveryText->setVisible( showKey );
++    ui->recoveryKey->setVisible( showKey );
+     if ( !m_failure.has_value() )
+     {
+         if ( Calamares::Settings::instance()->isSetupMode() )
+@@ -101,6 +119,12 @@ FinishedPage::retranslate()
+                                                  "or close the installer.</p></body></html>",
+                                                  "@tooltip" ) );
+         }
++        ui->recoveryText->setText( tr( "<h2>Recovery key</h2>"
++                                       "Write this key down and keep it safe. It unlocks the encrypted "
++                                       "disk when the TPM cannot, for example after a firmware update "
++                                       "or on another computer. It will not be shown again.",
++                                       "@info" ) );
++        ui->recoveryKey->setText( m_recoveryKey );
+     }
+     else
+     {
+diff --git a/src/modules/finished/FinishedPage.h b/src/modules/finished/FinishedPage.h
+index 7661afa75..27df01de0 100644
+--- a/src/modules/finished/FinishedPage.h
++++ b/src/modules/finished/FinishedPage.h
+@@ -39,6 +39,7 @@ protected:
+ private:
+     Ui::FinishedPage* ui;
+     std::optional< QString > m_failure;
++    QString m_recoveryKey;
+ };
+ 
+ #endif  // FINISHEDPAGE_H
+diff --git a/src/modules/finished/FinishedPage.ui b/src/modules/finished/FinishedPage.ui
+index f4d36bf2a..1e7b75c0d 100644
+--- a/src/modules/finished/FinishedPage.ui
++++ b/src/modules/finished/FinishedPage.ui
+@@ -60,6 +60,20 @@ SPDX-License-Identifier: GPL-3.0-or-later
+      </property>
+     </widget>
+    </item>
++   <item>
++    <widget class="QLabel" name="recoveryText">
++     <property name="text">
++      <string notr="true">&lt;Recovery key text&gt;</string>
++     </property>
++    </widget>
++   </item>
++   <item>
++    <widget class="QLabel" name="recoveryKey">
++     <property name="text">
++      <string notr="true">&lt;Recovery key&gt;</string>
++     </property>
++    </widget>
++   </item>
+    <item>
+     <spacer name="verticalSpacer_2">
+      <property name="orientation">
+diff --git a/src/modules/finished/FinishedViewStep.cpp b/src/modules/finished/FinishedViewStep.cpp
+index 6fe1687ad..e2764d78f 100644
+--- a/src/modules/finished/FinishedViewStep.cpp
++++ b/src/modules/finished/FinishedViewStep.cpp
+@@ -85,6 +85,7 @@ FinishedViewStep::isAtEnd() const
+ void
+ FinishedViewStep::onActivate()
+ {
++    m_config->takeRecoveryKey();
+     m_config->doNotify();
+     connect( qApp, &QApplication::aboutToQuit, m_config, qOverload<>( &Config::doRestart ) );
+ }
+diff --git a/src/modules/lukstpm2/LuksTpm2Job.cpp b/src/modules/lukstpm2/LuksTpm2Job.cpp
+index 8a7031b41..3415c502d 100644
+--- a/src/modules/lukstpm2/LuksTpm2Job.cpp
++++ b/src/modules/lukstpm2/LuksTpm2Job.cpp
+@@ -20,6 +20,7 @@
+ #include <QFile>
+ #include <QJsonDocument>
+ #include <QJsonObject>
++#include <QRegularExpression>
+ 
+ LuksTpm2Job::LuksTpm2Job( QObject* parent )
+     : Calamares::CppJob( parent )
+@@ -49,15 +50,42 @@ enrolCommand( const QString& device, const QString& pcrs, const QString& pinMemo
+     return command << device;
+ }
+ 
+-/// @brief @p command with PASSWORD and NEWPIN read from stdin into its environment
++/// @brief @p command with the variables @p names read from stdin, a line each, into its environment
+ STATICTEST QStringList
+-withSecrets( const QStringList& command )
++withSecrets( const QStringList& command, const QStringList& names )
+ {
+-    static const QString script
+-        = QStringLiteral( "IFS= read -r PASSWORD && IFS= read -r NEWPIN && export PASSWORD NEWPIN && exec \"$@\"" );
++    QStringList reads;
++    for ( const QString& name : names )
++    {
++        reads << QStringLiteral( "IFS= read -r " ) + name;
++    }
++    const QString script = reads.join( QStringLiteral( " && " ) ) + QStringLiteral( " && export " ) + names.join( ' ' )
++        + QStringLiteral( " && exec \"$@\"" );
+     return QStringList { QStringLiteral( "sh" ), QStringLiteral( "-c" ), script, QStringLiteral( "sh" ) } + command;
+ }
+ 
++/// @brief A systemd recovery key: 8 groups of 8 modhex characters, joined by '-'
++static const QRegularExpression&
++recoveryKeyShape()
++{
++    static const QRegularExpression shape( QStringLiteral( "[cbdefghijklnrtuv]{8}(?:-[cbdefghijklnrtuv]{8}){7}" ) );
++    return shape;
++}
++
++/// @brief The recovery key in @p text (systemd-cryptenroll output), or empty
++STATICTEST QString
++recoveryKeyIn( const QString& text )
++{
++    return recoveryKeyShape().match( text ).captured( 0 );
++}
++
++/// @brief @p text with anything shaped like a recovery key blanked out
++STATICTEST QString
++redactRecoveryKeys( QString text )
++{
++    return text.replace( recoveryKeyShape(), QStringLiteral( "<recovery key>" ) );
++}
++
+ /// @brief Does @p dump (luksDump JSON, stderr merged in) have a systemd-tpm2 token?
+ STATICTEST bool
+ hasTpm2Token( const QString& dump )
+@@ -105,7 +133,8 @@ LuksTpm2Job::enrol( const QString& device,
+         return QStringLiteral( "a newline in the passphrase or PIN" );
+     }
+ 
+-    Calamares::Utils::Runner enrolment( withSecrets( enrolCommand( device, m_pcrs, pinMemory ) ) );
++    Calamares::Utils::Runner enrolment( withSecrets( enrolCommand( device, m_pcrs, pinMemory ),
++                                                     { QStringLiteral( "PASSWORD" ), QStringLiteral( "NEWPIN" ) } ) );
+     enrolment.setLocation( targetLocation() )
+         .setTimeout( std::chrono::seconds( 120 ) )
+         .setInput( passphrase + '\n' + pin + '\n' );
+@@ -127,6 +156,49 @@ LuksTpm2Job::enrol( const QString& device,
+     return QString();
+ }
+ 
++QString
++LuksTpm2Job::enrolRecoveryKey( const QString& device, const QString& passphrase, QString& key ) const
++{
++    QString output;
++    Calamares::Utils::Runner enrolment(
++        withSecrets( { QStringLiteral( "systemd-cryptenroll" ), QStringLiteral( "--recovery-key" ), device },
++                     { QStringLiteral( "PASSWORD" ) } ) );
++    enrolment.setLocation( targetLocation() )
++        .setTimeout( std::chrono::seconds( 120 ) )
++        .setInput( passphrase + '\n' )
++        .enableOutputProcessing();
++    // keeps the key out of the log
++    connect( &enrolment, &Calamares::Utils::Runner::output, [ &output ]( const QString& s ) { output += s; } );
++    const auto r = enrolment.run();
++    if ( r.getExitCode() != 0 )
++    {
++        return QStringLiteral( "systemd-cryptenroll --recovery-key exited %1: %2" )
++            .arg( r.getExitCode() )
++            .arg( redactRecoveryKeys( output ).trimmed() );
++    }
++    key = recoveryKeyIn( output );
++    return key.isEmpty() ? QStringLiteral( "no recovery key from systemd-cryptenroll" ) : QString();
++}
++
++QString
++LuksTpm2Job::enrolPassword( const QString& device, const QString& passphrase, const QString& password ) const
++{
++    Calamares::Utils::Runner enrolment(
++        withSecrets( { QStringLiteral( "systemd-cryptenroll" ), QStringLiteral( "--password" ), device },
++                     { QStringLiteral( "PASSWORD" ), QStringLiteral( "NEWPASSWORD" ) } ) );
++    enrolment.setLocation( targetLocation() )
++        .setTimeout( std::chrono::seconds( 120 ) )
++        .setInput( passphrase + '\n' + password + '\n' );
++    const auto r = enrolment.run();
++    if ( r.getExitCode() != 0 )
++    {
++        return QStringLiteral( "systemd-cryptenroll --password exited %1: %2" )
++            .arg( r.getExitCode() )
++            .arg( redactRecoveryKeys( r.getOutput() ) );
++    }
++    return QString();
++}
++
+ Calamares::JobResult
+ LuksTpm2Job::exec()
+ {
+@@ -197,6 +269,40 @@ LuksTpm2Job::exec()
+         }
+         cDebug() << "TPM2 token with a PIN enrolled for" << device;
+     }
++    if ( !m_recoveryKey )
++    {
++        return Calamares::JobResult::ok();
++    }
++
++    // the root volume gets the recovery key, the others the same key as a password
++    for ( int i = 0; i < wanted.size(); ++i )
++    {
++        if ( wanted.at( i ).toMap().value( QStringLiteral( "mountPoint" ) ).toString() == QStringLiteral( "/" ) )
++        {
++            wanted.move( i, 0 );
++            break;
++        }
++    }
++    QString key;
++    for ( const QVariant& partition : std::as_const( wanted ) )
++    {
++        const QVariantMap map = partition.toMap();
++        const QString device = map.value( QStringLiteral( "device" ) ).toString();
++        const QString passphrase = map.value( QStringLiteral( "luksPassphrase" ) ).toString();
++        const QString why
++            = key.isEmpty() ? enrolRecoveryKey( device, passphrase, key ) : enrolPassword( device, passphrase, key );
++        if ( !why.isEmpty() )
++        {
++            cWarning() << "Recovery key for" << device << "failed:" << why;
++            return Calamares::JobResult::error(
++                tr( "The recovery key could not be set up", "@error" ),
++                tr( "No recovery key could be enrolled for %1. Install again without the TPM option.", "@info" )
++                        .arg( device )
++                    + '\n' + why );
++        }
++        cDebug() << "Recovery key enrolled for" << device;
++    }
++    gs->insert( QStringLiteral( "luksRecoveryKey" ), Calamares::String::obscure( key ) );
+     return Calamares::JobResult::ok();
+ }
+ 
+@@ -204,6 +310,7 @@ void
+ LuksTpm2Job::setConfigurationMap( const QVariantMap& configurationMap )
+ {
+     m_pcrs = Calamares::getString( configurationMap, QStringLiteral( "tpm2Pcrs" ) );
++    m_recoveryKey = Calamares::getBool( configurationMap, QStringLiteral( "recoveryKey" ), false );
+ }
+ 
+ CALAMARES_PLUGIN_FACTORY_DEFINITION( LuksTpm2JobFactory, registerPlugin< LuksTpm2Job >(); )
+diff --git a/src/modules/lukstpm2/LuksTpm2Job.h b/src/modules/lukstpm2/LuksTpm2Job.h
+index dd5b0011f..8f41fe3c3 100644
+--- a/src/modules/lukstpm2/LuksTpm2Job.h
++++ b/src/modules/lukstpm2/LuksTpm2Job.h
+@@ -35,8 +35,11 @@ public:
+ private:
+     QString
+     enrol( const QString& device, const QString& passphrase, const QString& pin, const QString& pinMemory ) const;
++    QString enrolRecoveryKey( const QString& device, const QString& passphrase, QString& key ) const;
++    QString enrolPassword( const QString& device, const QString& passphrase, const QString& password ) const;
+ 
+     QString m_pcrs;
++    bool m_recoveryKey = false;
+ };
+ 
+ CALAMARES_PLUGIN_FACTORY_DECLARATION( LuksTpm2JobFactory )
+diff --git a/src/modules/lukstpm2/Tests.cpp b/src/modules/lukstpm2/Tests.cpp
+index 7d7e7344d..523e373af 100644
+--- a/src/modules/lukstpm2/Tests.cpp
++++ b/src/modules/lukstpm2/Tests.cpp
+@@ -17,9 +17,13 @@
+ 
+ // Implementation details
+ STATICTEST QStringList enrolCommand( const QString& device, const QString& pcrs, const QString& pinMemory );
+-STATICTEST QStringList withSecrets( const QStringList& command );
++STATICTEST QStringList withSecrets( const QStringList& command, const QStringList& names );
++STATICTEST QString recoveryKeyIn( const QString& text );
++STATICTEST QString redactRecoveryKeys( QString text );
+ STATICTEST bool hasTpm2Token( const QString& dump );
+ 
++static const QString key = QStringLiteral( "fhvgkkhn-ctvdrbnh-ijdlrkhe-ghvcjkdr-ugdeubrk-lfkjiktc-vrtfkjcd-bhnnkhgh" );
++
+ class LuksTpm2Tests : public QObject
+ {
+     Q_OBJECT
+@@ -32,6 +36,9 @@ private Q_SLOTS:
+ 
+     void testEnrolCommand();
+     void testWithSecrets();
++    void testRecoveryKeyIn_data();
++    void testRecoveryKeyIn();
++    void testRedactRecoveryKeys();
+     void testHasTpm2Token_data();
+     void testHasTpm2Token();
+ };
+@@ -58,11 +65,51 @@ void
+ LuksTpm2Tests::testWithSecrets()
+ {
+     const QString passphrase = QStringLiteral( " pass \\word\"$x " );
+-    Calamares::Utils::Runner r( withSecrets( { "sh", "-c", "printf '[%s|%s]' \"$PASSWORD\" \"$NEWPIN\"" } ) );
++    Calamares::Utils::Runner r(
++        withSecrets( { "sh", "-c", "printf '[%s|%s]' \"$PASSWORD\" \"$NEWPIN\"" }, { "PASSWORD", "NEWPIN" } ) );
+     r.setInput( passphrase + "\n12 34\n" );
+     const auto result = r.run();
+     QCOMPARE( result.getExitCode(), 0 );
+     QCOMPARE( result.getOutput(), "[" + passphrase + "|12 34]" );
++
++    Calamares::Utils::Runner one(
++        withSecrets( { "sh", "-c", "printf '[%s|%s]' \"$PASSWORD\" \"$NEWPIN\"" }, { "PASSWORD" } ) );
++    one.setInput( passphrase + "\n" );
++    QCOMPARE( one.run().getOutput(), "[" + passphrase + "|]" );
++}
++
++void
++LuksTpm2Tests::testRecoveryKeyIn_data()
++{
++    QTest::addColumn< QString >( "text" );
++    QTest::addColumn< QString >( "found" );
++
++    const QString systemd = "A secret recovery key has been generated for this volume:\n\n    " + key
++        + "\n\nPlease save this secret recovery key at a secure location.\n"
++          "New recovery key enrolled as key slot 2.\n";
++    QTest::newRow( "plain" ) << key + "\n" << key;
++    QTest::newRow( "stderr merged" ) << systemd << key;
++    QTest::newRow( "ansi" ) << "\x1b[0;1;39m" + key + "\x1b[0m\n" << key;
++    QTest::newRow( "none" ) << QStringLiteral( "Failed to unlock disk: Operation not permitted\n" ) << QString();
++    QTest::newRow( "short" ) << key.left( 62 ) << QString();
++    QTest::newRow( "not modhex" ) << key.toUpper() << QString();
++    QTest::newRow( "empty" ) << QString() << QString();
++}
++
++void
++LuksTpm2Tests::testRecoveryKeyIn()
++{
++    QFETCH( QString, text );
++    QFETCH( QString, found );
++
++    QCOMPARE( recoveryKeyIn( text ), found );
++}
++
++void
++LuksTpm2Tests::testRedactRecoveryKeys()
++{
++    QCOMPARE( redactRecoveryKeys( "a " + key + "\nb " + key ), QStringLiteral( "a <recovery key>\nb <recovery key>" ) );
++    QCOMPARE( redactRecoveryKeys( QStringLiteral( "no key here" ) ), QStringLiteral( "no key here" ) );
+ }
+ 
+ void
+diff --git a/src/modules/lukstpm2/lukstpm2.conf b/src/modules/lukstpm2/lukstpm2.conf
+index 0c9197e8a..1ae02bb30 100644
+--- a/src/modules/lukstpm2/lukstpm2.conf
++++ b/src/modules/lukstpm2/lukstpm2.conf
+@@ -23,3 +23,9 @@
+ # state) at most. Other PCRs measure the live boot, so the installed
+ # system would not unlock with the token.
+ tpm2Pcrs: ""
++# Also enrol a recovery key, which the finished module (not finishedq)
++# shows once. The root volume gets it as a systemd recovery key, every
++# other volume as a password. It sits in global storage, obscured, until
++# the finished page takes it, so preservefiles "from: config" between
++# them would save it.
++recoveryKey: false
+diff --git a/src/modules/lukstpm2/lukstpm2.schema.yaml b/src/modules/lukstpm2/lukstpm2.schema.yaml
+index ef6b99c38..5b83051b0 100644
+--- a/src/modules/lukstpm2/lukstpm2.schema.yaml
++++ b/src/modules/lukstpm2/lukstpm2.schema.yaml
+@@ -7,3 +7,4 @@ additionalProperties: false
+ type: object
+ properties:
+     tpm2Pcrs: { type: string }
++    recoveryKey: { type: boolean, default: false }
