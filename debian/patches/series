@@ -6,6 +6,7 @@ fstab-tpm2-device.patch
 lukstpm2-module.patch
 partition-summary-encrypted.patch
 lukstpm2-recovery-key.patch
+lukstpm2-fido2.patch
 umount-stacked-mounts.patch
 clearmounts-stacked-only.patch
 essential-lvs.patch
