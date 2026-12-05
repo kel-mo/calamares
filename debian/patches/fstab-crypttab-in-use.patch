@@ -1,0 +1,63 @@
+Description: Write crypttab lines only for LUKS volumes the install uses
+ The partitions in global storage cover every disk, so a LUKS volume
+ open on another disk in the live session got a crypttab line in the
+ target, and each boot waited for its device or asked for its
+ passphrase. A volume with no mount point that Calamares did not format
+ now gets a line only when a partition the install mounts or formatted
+ sits on it, such as an LV of a volume group on it. A mapper that is no
+ longer open gets none; when lsblk cannot tell, the line stays.
+ .
+Author: Kel Modderman <kelvmod@gmail.com>
+Forwarded: not-yet
+Last-Update: 2026-12-05
+---
+diff --git a/src/modules/fstab/main.py b/src/modules/fstab/main.py
+index bd7ae77c3..90333d20e 100755
+--- a/src/modules/fstab/main.py
++++ b/src/modules/fstab/main.py
+@@ -15,6 +15,7 @@
+ import os
+ import re
+ import copy
++import subprocess
+ 
+ import libcalamares
+ 
+@@ -151,6 +152,12 @@ class FstabGenerator(object):
+         if not mapper_name or not luks_uuid:
+             return None
+ 
++        # partitions lists every disk's, so LUKS open on another disk is here too
++        if (not partition.get("mountPoint") and not partition.get("claimed")
++                and not self.used_by_install(mapper_name)):
++            libcalamares.utils.debug("No crypttab line for {!s}: nothing of the install is on it".format(mapper_name))
++            return None
++
+         crypttab_options = self.crypttab_options
+         # Make sure to not use missing keyfile
+         if os.path.isfile(os.path.join(self.root_mount_point, "crypto_keyfile.bin")):
+@@ -180,6 +187,24 @@ class FstabGenerator(object):
+             options=crypttab_options,
+         )
+ 
++    def used_by_install(self, mapper_name):
++        """ Does a partition the install mounts or formatted sit on
++        /dev/mapper/<mapper_name>, such as an LV of a volume group on it?
++        A mapper that is gone carries nothing; when lsblk cannot tell, yes.
++        """
++        mapper = os.path.join("/dev/mapper", mapper_name)
++        if not os.path.exists(mapper):
++            return False
++        out = []
++        try:
++            libcalamares.utils.host_env_process_output(["lsblk", "-lnpo", "NAME", mapper], out)
++        except subprocess.CalledProcessError as e:
++            libcalamares.utils.warning("lsblk for {!s} failed: {!s}".format(mapper_name, e))
++            return True
++        stacked = {os.path.realpath(n) for n in "".join(out).splitlines() if n}
++        return any(os.path.realpath(p["device"]) in stacked
++                   for p in self.partitions if p.get("mountPoint") or p.get("claimed"))
++
+     def print_crypttab_line(self, dct, file=None):
+         """ Prints line to '/etc/crypttab' file. """
+         line = "{:21} {:<45} {} {}".format(dct["name"],

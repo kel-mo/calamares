@@ -8,3 +8,4 @@ partition-summary-encrypted.patch
 lukstpm2-recovery-key.patch
 umount-stacked-mounts.patch
 clearmounts-stacked-only.patch
+fstab-crypttab-in-use.patch
