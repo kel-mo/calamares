@@ -38,6 +38,8 @@ calamares (3.4.3-1.11) UNRELEASED; urgency=medium
     volume is kept as /.
   * The installer can set up unlocking with a security key (FIDO2)
     instead of the TPM, when partition.conf turns it on.
+  * The Calamares module that enrols the TPM token and the recovery key
+    is now called luksenroll.
 
  -- Kel Modderman <kelvmod@gmail.com>  Fri, 04 Dec 2026 04:54:43 +1000
 

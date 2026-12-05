@@ -13,26 +13,25 @@ Forwarded: not-yet
 Last-Update: 2026-12-05
 ---
 diff --git a/src/modules/fstab/main.py b/src/modules/fstab/main.py
-index 174f9238d..5b8c0e1ad 100755
+index 3d5e04fe5..fbfaa1035 100755
 --- a/src/modules/fstab/main.py
 +++ b/src/modules/fstab/main.py
-@@ -174,8 +174,10 @@ class FstabGenerator(object):
+@@ -174,8 +174,9 @@ class FstabGenerator(object):
                  crypttab_options = ""
  
          # dracut takes a swap into the initramfs only with x-initrd.attach
--        if partition.get("luksTpm2"):
+-        if partition.get("luksUnlock") == "tpm2":
 -            extra = ["tpm2-device=auto"] + (["x-initrd.attach"] if partition.get("fs") == "linuxswap" else [])
-+        token = ("tpm2-device=auto" if partition.get("luksTpm2")
-+                 else "fido2-device=auto" if partition.get("luksFido2") else None)
++        token = {"tpm2": "tpm2-device=auto", "fido2": "fido2-device=auto"}.get(partition.get("luksUnlock"))
 +        if token:
 +            extra = [token] + (["x-initrd.attach"] if partition.get("fs") == "linuxswap" else [])
              crypttab_options = ",".join(o for o in [crypttab_options] + extra if o)
  
          return dict(
-diff --git a/src/modules/lukstpm2/LuksTpm2Job.cpp b/src/modules/lukstpm2/LuksTpm2Job.cpp
-index 3415c502d..36d0f108a 100644
---- a/src/modules/lukstpm2/LuksTpm2Job.cpp
-+++ b/src/modules/lukstpm2/LuksTpm2Job.cpp
+diff --git a/src/modules/luksenroll/LuksEnrollJob.cpp b/src/modules/luksenroll/LuksEnrollJob.cpp
+index c19935c1f..1019e7dad 100644
+--- a/src/modules/luksenroll/LuksEnrollJob.cpp
++++ b/src/modules/luksenroll/LuksEnrollJob.cpp
 @@ -11,6 +11,7 @@
  
  #include "GlobalStorage.h"
@@ -47,22 +46,22 @@ index 3415c502d..36d0f108a 100644
  #include <QRegularExpression>
 +#include <QThread>
  
- LuksTpm2Job::LuksTpm2Job( QObject* parent )
+ LuksEnrollJob::LuksEnrollJob( QObject* parent )
      : Calamares::CppJob( parent )
-@@ -29,10 +31,37 @@ LuksTpm2Job::LuksTpm2Job( QObject* parent )
+@@ -29,10 +31,37 @@ LuksEnrollJob::LuksEnrollJob( QObject* parent )
  
- LuksTpm2Job::~LuksTpm2Job() {}
+ LuksEnrollJob::~LuksEnrollJob() {}
  
 +/// @brief Did the partition page ask for a security key rather than the TPM?
 +static bool
 +fido2Wanted()
 +{
 +    const auto* gs = Calamares::JobQueue::instanceGlobalStorage();
-+    return gs && gs->value( QStringLiteral( "luksFido2" ) ).toBool();
++    return gs && gs->value( QStringLiteral( "luksUnlock" ) ).toString() == QStringLiteral( "fido2" );
 +}
 +
  QString
- LuksTpm2Job::prettyName() const
+ LuksEnrollJob::prettyName() const
  {
 -    return tr( "Setting up unlocking with the TPM and a PIN…", "@status" );
 +    return fido2Wanted() ? tr( "Setting up unlocking with a security key…", "@status" )
@@ -70,7 +69,7 @@ index 3415c502d..36d0f108a 100644
 +}
 +
 +QString
-+LuksTpm2Job::prettyStatusMessage() const
++LuksEnrollJob::prettyStatusMessage() const
 +{
 +    // read by the job queue's thread
 +    Calamares::MutexLocker lock( &m_statusLock );
@@ -78,7 +77,7 @@ index 3415c502d..36d0f108a 100644
 +}
 +
 +void
-+LuksTpm2Job::setStatus( const QString& status, qreal done )
++LuksEnrollJob::setStatus( const QString& status, qreal done )
 +{
 +    {
 +        Calamares::MutexLocker lock( &m_statusLock );
@@ -162,25 +161,51 @@ index 3415c502d..36d0f108a 100644
          {
              return true;
          }
-@@ -149,13 +224,56 @@ LuksTpm2Job::enrol( const QString& device,
-                                      QStringLiteral( "--dump-json-metadata" ),
-                                      device } );
-     dump.setLocation( targetLocation() ).setTimeout( std::chrono::seconds( 30 ) );
--    if ( !hasTpm2Token( dump.run().getOutput() ) )
-+    if ( !hasToken( dump.run().getOutput(), QStringLiteral( "systemd-tpm2" ) ) )
-     {
-         return QStringLiteral( "no systemd-tpm2 token after enrolling" );
-     }
-     return QString();
+@@ -118,6 +193,19 @@ targetLocation()
+                                              : Calamares::Utils::RunLocation::RunInTarget;
  }
  
++/// @brief Empty when @p device's LUKS2 header has a token of @p type, after enrolling it; else why not
++static QString
++checkToken( const QString& device, const QString& type )
++{
++    Calamares::Utils::Runner dump( { QStringLiteral( "cryptsetup" ),
++                                     QStringLiteral( "luksDump" ),
++                                     QStringLiteral( "--dump-json-metadata" ),
++                                     device } );
++    dump.setLocation( targetLocation() ).setTimeout( std::chrono::seconds( 30 ) );
++    return hasToken( dump.run().getOutput(), type ) ? QString()
++                                                    : QStringLiteral( "no %1 token after enrolling" ).arg( type );
++}
++
+ QString
+ LuksEnrollJob::enrol( const QString& device,
+                       const QString& passphrase,
+@@ -144,16 +232,44 @@ LuksEnrollJob::enrol( const QString& device,
+         return QStringLiteral( "systemd-cryptenroll exited %1: %2" ).arg( r.getExitCode() ).arg( r.getOutput() );
+     }
+ 
+-    Calamares::Utils::Runner dump( { QStringLiteral( "cryptsetup" ),
+-                                     QStringLiteral( "luksDump" ),
+-                                     QStringLiteral( "--dump-json-metadata" ),
+-                                     device } );
+-    dump.setLocation( targetLocation() ).setTimeout( std::chrono::seconds( 30 ) );
+-    if ( !hasTpm2Token( dump.run().getOutput() ) )
++    return checkToken( device, QStringLiteral( "systemd-tpm2" ) );
++}
++
 +QString
-+LuksTpm2Job::enrolFido2( const QString& device, const QString& passphrase, const QString& pin, bool userPresence ) const
++LuksEnrollJob::enrolFido2( const QString& device,
++                           const QString& passphrase,
++                           const QString& pin,
++                           bool userPresence ) const
 +{
 +    if ( device.isEmpty() || passphrase.isEmpty() )
-+    {
+     {
+-        return QStringLiteral( "no systemd-tpm2 token after enrolling" );
 +        return QStringLiteral( "no device or passphrase" );
-+    }
+     }
+-    return QString();
 +    if ( passphrase.contains( '\n' ) || pin.contains( '\n' ) )
 +    {
 +        return QStringLiteral( "a newline in the passphrase or PIN" );
@@ -205,57 +230,64 @@ index 3415c502d..36d0f108a 100644
 +        return QStringLiteral( "varlinkctl exited %1: %2" ).arg( r.getExitCode() ).arg( r.getOutput() );
 +    }
 +
-+    Calamares::Utils::Runner dump( { QStringLiteral( "cryptsetup" ),
-+                                     QStringLiteral( "luksDump" ),
-+                                     QStringLiteral( "--dump-json-metadata" ),
-+                                     device } );
-+    dump.setLocation( targetLocation() ).setTimeout( std::chrono::seconds( 30 ) );
-+    if ( !hasToken( dump.run().getOutput(), QStringLiteral( "systemd-fido2" ) ) )
-+    {
-+        return QStringLiteral( "no systemd-fido2 token after enrolling" );
-+    }
-+    return QString();
-+}
-+
++    return checkToken( device, QStringLiteral( "systemd-fido2" ) );
+ }
+ 
  QString
- LuksTpm2Job::enrolRecoveryKey( const QString& device, const QString& passphrase, QString& key ) const
- {
-@@ -210,21 +328,31 @@ LuksTpm2Job::exec()
-     }
+@@ -213,18 +329,49 @@ LuksEnrollJob::exec()
+     // nothing after this job needs the PIN
+     gs->remove( QStringLiteral( "luksUnlockPin" ) );
  
-     const QString pin = Calamares::String::obscure( gs->value( QStringLiteral( "luksTpm2Pin" ) ).toString() );
--    // nothing after this job needs the PIN
-+    const QString fido2Pin = Calamares::String::obscure( gs->value( QStringLiteral( "luksFido2Pin" ) ).toString() );
-+    // nothing after this job needs the PINs
-     gs->remove( QStringLiteral( "luksTpm2Pin" ) );
-+    gs->remove( QStringLiteral( "luksFido2Pin" ) );
-+
 +    // one or the other: the partition page offers them as a choice
-+    const bool fido2 = fido2Wanted();
-+    const QString token = fido2 ? QStringLiteral( "luksFido2" ) : QStringLiteral( "luksTpm2" );
-+    const QString failed = fido2 ? tr( "Unlocking with a security key could not be set up", "@error" )
-+                                 : tr( "Unlocking with the TPM could not be set up", "@error" );
-+    const QString again = fido2 ? tr( "Install again without the security key option.", "@info" )
-+                                : tr( "Install again without the TPM option.", "@info" );
- 
++    struct Method
++    {
++        QString failed;  ///< the error's title
++        QString none;  ///< no token for a device, %1
++        QString again;  ///< which box to untick
++        QString keyFile;  ///< the bootloader unlocks LUKS itself
++        const char* name;  ///< for the log
++        const char* enrolled;  ///< the log line, which the nightly reads
++    };
++    const QString unlock = gs->value( QStringLiteral( "luksUnlock" ) ).toString();
++    const bool fido2 = unlock == QStringLiteral( "fido2" );
++    const Method m = fido2 ? Method { tr( "Unlocking with a security key could not be set up", "@error" ),
++                                      tr( "No security key could be enrolled for %1.", "@info" ),
++                                      tr( "Install again without the security key option.", "@info" ),
++                                      tr( "The bootloader unlocks the encrypted system itself, so a security key "
++                                          "cannot be used. Install again without the security key option, or with "
++                                          "another bootloader.",
++                                          "@info" ),
++                                      "FIDO2",
++                                      "FIDO2 token enrolled for" }
++                           : Method { tr( "Unlocking with the TPM could not be set up", "@error" ),
++                                      tr( "No TPM2 token could be enrolled for %1.", "@info" ),
++                                      tr( "Install again without the TPM option.", "@info" ),
++                                      tr( "The bootloader unlocks the encrypted system itself, so the TPM "
++                                          "cannot be used. Install again without the TPM option, or with "
++                                          "another bootloader.",
++                                          "@info" ),
++                                      "TPM2",
++                                      "TPM2 token with a PIN enrolled for" };
++
      QVariantList wanted;
      const QVariantList partitions = gs->value( QStringLiteral( "partitions" ) ).toList();
      for ( const QVariant& partition : partitions )
      {
--        if ( partition.toMap().value( QStringLiteral( "luksTpm2" ) ).toBool() )
-+        if ( partition.toMap().value( token ).toBool() )
+-        if ( partition.toMap().value( QStringLiteral( "luksUnlock" ) ).toString() == QStringLiteral( "tpm2" ) )
++        if ( !unlock.isEmpty() && partition.toMap().value( QStringLiteral( "luksUnlock" ) ).toString() == unlock )
          {
              wanted.append( partition );
          }
      }
-     if ( wanted.isEmpty() )
+-    if ( wanted.isEmpty() )
++    if ( wanted.isEmpty() || ( !fido2 && unlock != QStringLiteral( "tpm2" ) ) )
      {
 -        cDebug() << "No partition asks for a TPM2 token.";
-+        cDebug() << "No partition asks for a" << token << "token.";
++        cDebug() << "No partition asks for a token to unlock it.";
          return Calamares::JobResult::ok();
      }
  
-@@ -232,14 +360,14 @@ LuksTpm2Job::exec()
+@@ -232,14 +379,10 @@ LuksEnrollJob::exec()
      if ( QFile::exists( root + QStringLiteral( "/crypto_keyfile.bin" ) ) )
      {
          cWarning() << "There is a key file in the target, so the bootloader unlocks LUKS itself.";
@@ -264,11 +296,7 @@ index 3415c502d..36d0f108a 100644
 -                                                "cannot be used. Install again without the TPM option, or with "
 -                                                "another bootloader.",
 -                                                "@info" ) );
-+        return Calamares::JobResult::error(
-+            failed,
-+            tr( "The bootloader unlocks the encrypted system itself, so it cannot be unlocked this way. "
-+                "Install again without this option, or with another bootloader.",
-+                "@info" ) );
++        return Calamares::JobResult::error( m.failed, m.keyFile );
      }
      QString pinMemory;
 -    if ( wanted.size() > 1 )
@@ -276,7 +304,7 @@ index 3415c502d..36d0f108a 100644
      {
          Calamares::Utils::Runner help( { QStringLiteral( "systemd-cryptenroll" ), QStringLiteral( "--help" ) } );
          help.setLocation( targetLocation() ).setTimeout( std::chrono::seconds( 10 ) );
-@@ -253,22 +381,61 @@ LuksTpm2Job::exec()
+@@ -253,22 +396,58 @@ LuksEnrollJob::exec()
              pinMemory = QStringLiteral( "1G" );
          }
      }
@@ -303,7 +331,7 @@ index 3415c502d..36d0f108a 100644
 +                               .arg( i + 1 )
 +                               .arg( wanted.size() ),
 +                           qreal( i ) / wanted.size() );
-+                why = enrolFido2( device, passphrase, fido2Pin, userPresence );
++                why = enrolFido2( device, passphrase, pin, userPresence );
 +                if ( why.isEmpty() || attempt == 3 || !isTouchMissed( why ) )
 +                {
 +                    break;
@@ -327,27 +355,25 @@ index 3415c502d..36d0f108a 100644
 -            return Calamares::JobResult::error(
 -                tr( "Unlocking with the TPM could not be set up", "@error" ),
 -                tr( "No TPM2 token could be enrolled for %1. Install again without the TPM option.", "@info" )
-+            cWarning() << token << "token for" << device << "failed:" << why;
+-                        .arg( device )
+-                    + '\n' + why );
++            cWarning() << m.name << "token for" << device << "failed:" << why;
 +            const QString detail = fido2 && isPinRefused( why )
 +                ? tr( "The security key needs its PIN for %1. Install again with the key's PIN, or "
 +                      "without the security key option.",
 +                      "@info" )
 +                      .arg( device )
-+                : ( fido2 ? tr( "No security key could be enrolled for %1.", "@info" )
-+                          : tr( "No TPM2 token could be enrolled for %1.", "@info" ) )
-                         .arg( device )
--                    + '\n' + why );
-+                    + ' ' + again;
-+            return Calamares::JobResult::error( failed, detail + '\n' + why );
++                : m.none.arg( device ) + ' ' + m.again;
++            return Calamares::JobResult::error( m.failed, detail + '\n' + why );
          }
 -        cDebug() << "TPM2 token with a PIN enrolled for" << device;
-+        cDebug() << ( fido2 ? "FIDO2 token enrolled for" : "TPM2 token with a PIN enrolled for" ) << device;
++        cDebug() << m.enrolled << device;
      }
 +    setStatus( QString(), 1.0 );
      if ( !m_recoveryKey )
      {
          return Calamares::JobResult::ok();
-@@ -294,11 +461,9 @@ LuksTpm2Job::exec()
+@@ -294,11 +473,9 @@ LuksEnrollJob::exec()
          if ( !why.isEmpty() )
          {
              cWarning() << "Recovery key for" << device << "failed:" << why;
@@ -358,14 +384,14 @@ index 3415c502d..36d0f108a 100644
 -                    + '\n' + why );
 +            return Calamares::JobResult::error( tr( "The recovery key could not be set up", "@error" ),
 +                                                tr( "No recovery key could be enrolled for %1.", "@info" ).arg( device )
-+                                                    + ' ' + again + '\n' + why );
++                                                    + ' ' + m.again + '\n' + why );
          }
          cDebug() << "Recovery key enrolled for" << device;
      }
-diff --git a/src/modules/lukstpm2/LuksTpm2Job.h b/src/modules/lukstpm2/LuksTpm2Job.h
-index 8f41fe3c3..0bcaf698c 100644
---- a/src/modules/lukstpm2/LuksTpm2Job.h
-+++ b/src/modules/lukstpm2/LuksTpm2Job.h
+diff --git a/src/modules/luksenroll/LuksEnrollJob.h b/src/modules/luksenroll/LuksEnrollJob.h
+index c3c6ade2c..a7209f6e2 100644
+--- a/src/modules/luksenroll/LuksEnrollJob.h
++++ b/src/modules/luksenroll/LuksEnrollJob.h
 @@ -14,10 +14,11 @@
  #include "DllMacro.h"
  #include "utils/PluginFactory.h"
@@ -374,13 +400,13 @@ index 8f41fe3c3..0bcaf698c 100644
  #include <QObject>
  #include <QVariantMap>
  
--/// @brief Enrols a TPM2 token with a PIN on each partition marked luksTpm2
-+/// @brief Enrols a TPM2 token with a PIN on each partition marked luksTpm2, or a FIDO2 token on each marked luksFido2
- class PLUGINDLLEXPORT LuksTpm2Job : public Calamares::CppJob
+-/// @brief Enrols a TPM2 token with a PIN on each partition whose luksUnlock is tpm2
++/// @brief Enrols a token on each partition with a luksUnlock: tpm2 (with a PIN) or fido2
+ class PLUGINDLLEXPORT LuksEnrollJob : public Calamares::CppJob
  {
      Q_OBJECT
 @@ -27,6 +28,7 @@ public:
-     ~LuksTpm2Job() override;
+     ~LuksEnrollJob() override;
  
      QString prettyName() const override;
 +    QString prettyStatusMessage() const override;
@@ -402,11 +428,11 @@ index 8f41fe3c3..0bcaf698c 100644
 +    mutable QMutex m_statusLock;
  };
  
- CALAMARES_PLUGIN_FACTORY_DECLARATION( LuksTpm2JobFactory )
-diff --git a/src/modules/lukstpm2/Tests.cpp b/src/modules/lukstpm2/Tests.cpp
-index 523e373af..e9925939a 100644
---- a/src/modules/lukstpm2/Tests.cpp
-+++ b/src/modules/lukstpm2/Tests.cpp
+ CALAMARES_PLUGIN_FACTORY_DECLARATION( LuksEnrollJobFactory )
+diff --git a/src/modules/luksenroll/Tests.cpp b/src/modules/luksenroll/Tests.cpp
+index a35779b76..27d0f29a6 100644
+--- a/src/modules/luksenroll/Tests.cpp
++++ b/src/modules/luksenroll/Tests.cpp
 @@ -10,6 +10,8 @@
  #include "utils/Logger.h"
  #include "utils/Runner.h"
@@ -445,12 +471,12 @@ index 523e373af..e9925939a 100644
  };
  
  void
-@@ -113,28 +124,88 @@ LuksTpm2Tests::testRedactRecoveryKeys()
+@@ -113,28 +124,88 @@ LuksEnrollTests::testRedactRecoveryKeys()
  }
  
  void
--LuksTpm2Tests::testHasTpm2Token_data()
-+LuksTpm2Tests::testHasToken_data()
+-LuksEnrollTests::testHasTpm2Token_data()
++LuksEnrollTests::testHasToken_data()
  {
      QTest::addColumn< QString >( "dump" );
      QTest::addColumn< bool >( "found" );
@@ -479,8 +505,8 @@ index 523e373af..e9925939a 100644
  }
  
  void
--LuksTpm2Tests::testHasTpm2Token()
-+LuksTpm2Tests::testHasToken()
+-LuksEnrollTests::testHasTpm2Token()
++LuksEnrollTests::testHasToken()
  {
      QFETCH( QString, dump );
      QFETCH( bool, found );
@@ -491,7 +517,7 @@ index 523e373af..e9925939a 100644
 +}
 +
 +void
-+LuksTpm2Tests::testFido2VarlinkParameters()
++LuksEnrollTests::testFido2VarlinkParameters()
 +{
 +    const QString passphrase = QStringLiteral( "pass\"word" );
 +    const auto parse = []( const QString& json ) { return QJsonDocument::fromJson( json.toUtf8() ).object(); };
@@ -512,7 +538,7 @@ index 523e373af..e9925939a 100644
 +}
 +
 +void
-+LuksTpm2Tests::testIsTouchMissed()
++LuksEnrollTests::testIsTouchMissed()
 +{
 +    QVERIFY( isTouchMissed( "varlinkctl exited 1: Method call failed: io.systemd.CryptEnroll.FidoActionTimeout" ) );
 +    QVERIFY( isTouchMissed( "varlinkctl exited 1: io.systemd.CryptEnroll.FidoDeviceNotFound" ) );
@@ -542,27 +568,25 @@ index 523e373af..e9925939a 100644
 +                            "io.systemd.CryptEnroll.FidoDeviceNotFound" ) );
  }
  
- QTEST_GUILESS_MAIN( LuksTpm2Tests )
-diff --git a/src/modules/lukstpm2/lukstpm2.conf b/src/modules/lukstpm2/lukstpm2.conf
-index 1ae02bb30..0e0265f5e 100644
---- a/src/modules/lukstpm2/lukstpm2.conf
-+++ b/src/modules/lukstpm2/lukstpm2.conf
-@@ -3,8 +3,13 @@
- #
+ QTEST_GUILESS_MAIN( LuksEnrollTests )
+diff --git a/src/modules/luksenroll/luksenroll.conf b/src/modules/luksenroll/luksenroll.conf
+index afdf5c397..848d1fac6 100644
+--- a/src/modules/luksenroll/luksenroll.conf
++++ b/src/modules/luksenroll/luksenroll.conf
+@@ -4,7 +4,12 @@
  # Enrols a TPM2 token with a PIN in the LUKS2 header of each encrypted
  # partition the partition module marked for it ("Unlock with the TPM and a
--# PIN", see tpm2Unlock in partition.conf), beside its passphrase. If a
--# token cannot be enrolled, the installation fails.
-+# PIN", see tpm2Unlock in partition.conf), beside its passphrase; or, for
-+# "Unlock with a security key" (fido2Unlock), a FIDO2 token, the user
+ # PIN", see tpm2Unlock in partition.conf: luksUnlock "tpm2" in global
+-# storage), beside its passphrase. If a token cannot be enrolled, the
++# storage), beside its passphrase; or, for "Unlock with a security key"
++# (fido2Unlock, luksUnlock "fido2"), a FIDO2 token, the user
 +# touching the key for each volume. Swap is enrolled without the touch, so
 +# a boot asks for one touch, and the key's PIN once if it has one. That
 +# needs systemd-cryptenroll on Varlink (systemd 262 and later), which takes
 +# the key's PIN and tries it once. If a token cannot be enrolled, the
-+# installation fails.
+ # installation fails.
  #
  # Put it in the exec sequence after luksbootkeyfile and fstab, which writes
- # tpm2-device=auto into crypttab, and before the initramfs module (dracut).
 diff --git a/src/modules/partition/Config.cpp b/src/modules/partition/Config.cpp
 index d4b783df4..90747e1aa 100644
 --- a/src/modules/partition/Config.cpp
@@ -628,10 +652,10 @@ index b9a1b6fef..27387dd77 100644
      int m_tpm2PinMinLength = 4;
      QString m_efiBootLoader;
 diff --git a/src/modules/partition/PartitionViewStep.cpp b/src/modules/partition/PartitionViewStep.cpp
-index c2045e81d..fbc3a7566 100644
+index bdbec6f9d..46da26c4d 100644
 --- a/src/modules/partition/PartitionViewStep.cpp
 +++ b/src/modules/partition/PartitionViewStep.cpp
-@@ -693,11 +693,13 @@ PartitionViewStep::onLeave()
+@@ -693,7 +693,7 @@ PartitionViewStep::onLeave()
          return;
      }
  
@@ -639,15 +663,9 @@ index c2045e81d..fbc3a7566 100644
 +    // only the guided choices offer the TPM or a security key: drop an abandoned one
      {
          auto* gs = Calamares::JobQueue::instanceGlobalStorage();
-         gs->insert( QStringLiteral( "luksTpm2" ), false );
-         gs->remove( QStringLiteral( "luksTpm2Pin" ) );
-+        gs->insert( QStringLiteral( "luksFido2" ), false );
-+        gs->remove( QStringLiteral( "luksFido2Pin" ) );
-     }
- 
-     const auto* branding = Calamares::Branding::instance();
+         gs->remove( QStringLiteral( "luksUnlock" ) );
 diff --git a/src/modules/partition/gui/ChoicePage.cpp b/src/modules/partition/gui/ChoicePage.cpp
-index afe0c9508..522a4077f 100644
+index 6cd0d2612..dfd90e35e 100644
 --- a/src/modules/partition/gui/ChoicePage.cpp
 +++ b/src/modules/partition/gui/ChoicePage.cpp
 @@ -465,6 +465,7 @@ ChoicePage::refreshTpm2Offer()
@@ -666,18 +684,21 @@ index afe0c9508..522a4077f 100644
      }
  
      Device* currd = selectedDevice();
-@@ -721,6 +723,9 @@ ChoicePage::onLeave()
+@@ -719,8 +721,10 @@ ChoicePage::onLeave()
+         = useLuksPassphrase ? Calamares::String::obscure( m_encryptWidget->passphrase() ) : QString();
+     gs->insert( "luksPassphrase", storedLuksPassphrase );
      const bool useTpm2 = useLuksPassphrase && m_encryptWidget->tpm2Requested();
-     gs->insert( "luksTpm2", useTpm2 );
-     gs->insert( "luksTpm2Pin", useTpm2 ? Calamares::String::obscure( m_encryptWidget->tpm2Pin() ) : QString() );
+-    gs->insert( "luksUnlock", useTpm2 ? QStringLiteral( "tpm2" ) : QString() );
+-    gs->insert( "luksUnlockPin", useTpm2 ? Calamares::String::obscure( m_encryptWidget->tpm2Pin() ) : QString() );
 +    const bool useFido2 = useLuksPassphrase && m_encryptWidget->fido2Requested();
-+    gs->insert( "luksFido2", useFido2 );
-+    gs->insert( "luksFido2Pin", useFido2 ? Calamares::String::obscure( m_encryptWidget->fido2Pin() ) : QString() );
++    gs->insert( "luksUnlock", useTpm2 ? QStringLiteral( "tpm2" ) : useFido2 ? QStringLiteral( "fido2" ) : QString() );
++    const QString unlockPin = useTpm2 ? m_encryptWidget->tpm2Pin() : useFido2 ? m_encryptWidget->fido2Pin() : QString();
++    gs->insert( "luksUnlockPin", Calamares::String::obscure( unlockPin ) );
  
      if ( m_config->installChoice() == InstallChoice::Alongside )
      {
 diff --git a/src/modules/partition/gui/EncryptWidget.cpp b/src/modules/partition/gui/EncryptWidget.cpp
-index 39c296bc6..4b5a64a3b 100644
+index 39c296bc6..c21ab4977 100644
 --- a/src/modules/partition/gui/EncryptWidget.cpp
 +++ b/src/modules/partition/gui/EncryptWidget.cpp
 @@ -72,9 +72,13 @@ EncryptWidget::EncryptWidget( QWidget* parent )
@@ -779,57 +800,73 @@ index 39c296bc6..4b5a64a3b 100644
  }
  
  void
-@@ -329,18 +376,46 @@ EncryptWidget::onCheckBoxStateChanged( Calamares::checkBoxStateType checked )
+@@ -323,24 +370,59 @@ EncryptWidget::onCheckBoxStateChanged( Calamares::checkBoxStateType checked )
+     m_ui->m_passphraseLineEdit->clear();
+     m_ui->m_confirmLineEdit->clear();
+     m_ui->m_iconLabel->clear();
++    clearTpm2( true );
++    clearFido2( true );
++    updateUnlockRows();
++
++    updateState();
++}
++
++void
++EncryptWidget::clearTpm2( bool untick )
++{
++    if ( untick )
+     {
+         const QSignalBlocker blocker( m_ui->m_tpm2CheckBox );
+         m_ui->m_tpm2CheckBox->setChecked( false );
      }
      m_ui->m_pinLineEdit->clear();
      m_ui->m_pinConfirmLineEdit->clear();
 -    updateTpm2Row();
++    m_ui->m_pinIconLabel->clear();
++}
+ 
++void
++EncryptWidget::clearFido2( bool untick )
++{
++    if ( untick )
 +    {
 +        const QSignalBlocker blocker( m_ui->m_fido2CheckBox );
 +        m_ui->m_fido2CheckBox->setChecked( false );
 +    }
 +    m_ui->m_fido2PinLineEdit->clear();
++}
++
++void
++EncryptWidget::onTpm2CheckBoxStateChanged( Calamares::checkBoxStateType checked )
++{
++    clearTpm2( false );
++    // one or the other
++    if ( checked != Calamares::checkBoxUncheckedValue )
++    {
++        clearFido2( true );
++    }
 +    updateUnlockRows();
- 
      updateState();
  }
  
  void
 -EncryptWidget::onTpm2CheckBoxStateChanged( Calamares::checkBoxStateType )
-+EncryptWidget::onTpm2CheckBoxStateChanged( Calamares::checkBoxStateType checked )
- {
-     m_ui->m_pinLineEdit->clear();
-     m_ui->m_pinConfirmLineEdit->clear();
-     m_ui->m_pinIconLabel->clear();
--    updateTpm2Row();
-+    // one or the other
-+    if ( checked != Calamares::checkBoxUncheckedValue )
-+    {
-+        const QSignalBlocker blocker( m_ui->m_fido2CheckBox );
-+        m_ui->m_fido2CheckBox->setChecked( false );
-+        m_ui->m_fido2PinLineEdit->clear();
-+    }
-+    updateUnlockRows();
-+    updateState();
-+}
-+
-+void
 +EncryptWidget::onFido2CheckBoxStateChanged( Calamares::checkBoxStateType checked )
-+{
-+    m_ui->m_fido2PinLineEdit->clear();
+ {
+-    m_ui->m_pinLineEdit->clear();
+-    m_ui->m_pinConfirmLineEdit->clear();
+-    m_ui->m_pinIconLabel->clear();
+-    updateTpm2Row();
++    clearFido2( false );
 +    if ( checked != Calamares::checkBoxUncheckedValue )
 +    {
-+        const QSignalBlocker blocker( m_ui->m_tpm2CheckBox );
-+        m_ui->m_tpm2CheckBox->setChecked( false );
-+        m_ui->m_pinLineEdit->clear();
-+        m_ui->m_pinConfirmLineEdit->clear();
-+        m_ui->m_pinIconLabel->clear();
++        clearTpm2( true );
 +    }
 +    updateUnlockRows();
      updateState();
  }
  
-@@ -348,7 +423,7 @@ void
+@@ -348,7 +430,7 @@ void
  EncryptWidget::setFilesystem( const FileSystem::Type fs )
  {
      m_filesystem = fs;
@@ -839,7 +876,7 @@ index 39c296bc6..4b5a64a3b 100644
      {
          updateState( false );
 diff --git a/src/modules/partition/gui/EncryptWidget.h b/src/modules/partition/gui/EncryptWidget.h
-index 8fc06883f..572587219 100644
+index 8fc06883f..6a050d55f 100644
 --- a/src/modules/partition/gui/EncryptWidget.h
 +++ b/src/modules/partition/gui/EncryptWidget.h
 @@ -60,6 +60,13 @@ public:
@@ -856,19 +893,22 @@ index 8fc06883f..572587219 100644
      void retranslate();
  
  signals:
-@@ -70,8 +77,10 @@ private:
+@@ -70,8 +77,13 @@ private:
      void onPassphraseEdited();
      void onCheckBoxStateChanged( Calamares::checkBoxStateType checked );
      void onTpm2CheckBoxStateChanged( Calamares::checkBoxStateType checked );
 -    void updateTpm2Row();
 +    void onFido2CheckBoxStateChanged( Calamares::checkBoxStateType checked );
 +    void updateUnlockRows();
++    /// @brief Empties a method's PIN fields, and unticks its box (no signal) if @p untick
++    void clearTpm2( bool untick );
++    void clearFido2( bool untick );
      bool isTpm2Checked() const;
 +    bool isFido2Checked() const;
  
      Ui::EncryptWidget* m_ui;
      Encryption m_state;
-@@ -80,6 +89,7 @@ private:
+@@ -80,6 +92,7 @@ private:
      int m_lineHeight = 0;
      bool m_tpm2Offered = false;
      int m_tpm2PinMinLength = 4;
@@ -925,26 +965,14 @@ index 2f6f091a3..99a1afe6c 100644
   </widget>
   <resources/>
 diff --git a/src/modules/partition/jobs/FillGlobalStorageJob.cpp b/src/modules/partition/jobs/FillGlobalStorageJob.cpp
-index da002a35c..99e0d9147 100644
+index 0c2ca2885..e16e28a32 100644
 --- a/src/modules/partition/jobs/FillGlobalStorageJob.cpp
 +++ b/src/modules/partition/jobs/FillGlobalStorageJob.cpp
-@@ -140,6 +140,11 @@ mapForPartition( Partition* partition, const QString& uuid )
-                 map[ "luksTpm2" ] = true;
-                 deb << TR( "luksTpm2:", QStringLiteral( "true" ) );
-             }
-+            else if ( gs && gs->value( QStringLiteral( "luksFido2" ) ).toBool() && PartitionInfo::format( partition ) )
-+            {
-+                map[ "luksFido2" ] = true;
-+                deb << TR( "luksFido2:", QStringLiteral( "true" ) );
-+            }
-         }
-     }
- 
-@@ -302,6 +307,13 @@ FillGlobalStorageJob::prettyDescription() const
+@@ -304,6 +304,13 @@ FillGlobalStorageJob::prettyDescription() const
                                        "with the <strong>TPM and a PIN</strong>",
                                        "@info" ) );
                  }
-+                else if ( partitionMap.value( QStringLiteral( "luksFido2" ) ).toBool() )
++                else if ( partitionMap.value( QStringLiteral( "luksUnlock" ) ).toString() == QStringLiteral( "fido2" ) )
 +                {
 +                    //: "security key" as in the checkbox "Unlock with a security key"
 +                    lines.append( tr( "The system partition is <strong>encrypted</strong>, and unlocked at boot "
@@ -955,7 +983,7 @@ index da002a35c..99e0d9147 100644
                  {
                      lines.append( tr( "The system partition is <strong>encrypted</strong>", "@info" ) );
 diff --git a/src/modules/partition/partition.conf b/src/modules/partition/partition.conf
-index 9aa9ca9d5..2b71b8c34 100644
+index 43f0037c8..b3f8e29cd 100644
 --- a/src/modules/partition/partition.conf
 +++ b/src/modules/partition/partition.conf
 @@ -326,6 +326,14 @@ essentialMounts: [ "live-*", "control", "ventoy" ]

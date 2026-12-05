@@ -1,5 +1,5 @@
 Description: Enrol a recovery key beside the TPM2 token, and show it once
- With recoveryKey: true in lukstpm2.conf, the root volume gets a systemd
+ With recoveryKey: true in luksenroll.conf, the root volume gets a systemd
  recovery key after its TPM2 token, and every other volume the same key
  as a password, so one key opens them all when the TPM cannot. The key is
  read through the Runner's output signal, so it never reaches the log,
@@ -50,7 +50,7 @@ index f54b20091..6a5159da3 100644
  Config::doRestart( bool restartAnyway )
  {
 diff --git a/src/modules/finished/Config.h b/src/modules/finished/Config.h
-index 1349b7445..ed191f0e9 100644
+index 1349b7445..98549ed04 100644
 --- a/src/modules/finished/Config.h
 +++ b/src/modules/finished/Config.h
 @@ -28,6 +28,8 @@ class Config : public QObject
@@ -67,7 +67,7 @@ index 1349b7445..ed191f0e9 100644
      bool hasFailed() const { return !m_failureMessage.isEmpty() || !m_failureDetails.isEmpty(); }
  
 +    QString recoveryKey() const { return m_recoveryKey; }
-+    /// @brief Take the recovery key (from lukstpm2) out of global storage
++    /// @brief Take the recovery key (from luksenroll) out of global storage
 +    void takeRecoveryKey();
 +
      /** @brief Run the restart command, if desired.
@@ -201,17 +201,17 @@ index 6fe1687ad..e2764d78f 100644
      m_config->doNotify();
      connect( qApp, &QApplication::aboutToQuit, m_config, qOverload<>( &Config::doRestart ) );
  }
-diff --git a/src/modules/lukstpm2/LuksTpm2Job.cpp b/src/modules/lukstpm2/LuksTpm2Job.cpp
-index 8a7031b41..3415c502d 100644
---- a/src/modules/lukstpm2/LuksTpm2Job.cpp
-+++ b/src/modules/lukstpm2/LuksTpm2Job.cpp
+diff --git a/src/modules/luksenroll/LuksEnrollJob.cpp b/src/modules/luksenroll/LuksEnrollJob.cpp
+index 05c576f35..c19935c1f 100644
+--- a/src/modules/luksenroll/LuksEnrollJob.cpp
++++ b/src/modules/luksenroll/LuksEnrollJob.cpp
 @@ -20,6 +20,7 @@
  #include <QFile>
  #include <QJsonDocument>
  #include <QJsonObject>
 +#include <QRegularExpression>
  
- LuksTpm2Job::LuksTpm2Job( QObject* parent )
+ LuksEnrollJob::LuksEnrollJob( QObject* parent )
      : Calamares::CppJob( parent )
 @@ -49,15 +50,42 @@ enrolCommand( const QString& device, const QString& pcrs, const QString& pinMemo
      return command << device;
@@ -260,7 +260,7 @@ index 8a7031b41..3415c502d 100644
  /// @brief Does @p dump (luksDump JSON, stderr merged in) have a systemd-tpm2 token?
  STATICTEST bool
  hasTpm2Token( const QString& dump )
-@@ -105,7 +133,8 @@ LuksTpm2Job::enrol( const QString& device,
+@@ -105,7 +133,8 @@ LuksEnrollJob::enrol( const QString& device,
          return QStringLiteral( "a newline in the passphrase or PIN" );
      }
  
@@ -270,12 +270,12 @@ index 8a7031b41..3415c502d 100644
      enrolment.setLocation( targetLocation() )
          .setTimeout( std::chrono::seconds( 120 ) )
          .setInput( passphrase + '\n' + pin + '\n' );
-@@ -127,6 +156,49 @@ LuksTpm2Job::enrol( const QString& device,
+@@ -127,6 +156,49 @@ LuksEnrollJob::enrol( const QString& device,
      return QString();
  }
  
 +QString
-+LuksTpm2Job::enrolRecoveryKey( const QString& device, const QString& passphrase, QString& key ) const
++LuksEnrollJob::enrolRecoveryKey( const QString& device, const QString& passphrase, QString& key ) const
 +{
 +    QString output;
 +    Calamares::Utils::Runner enrolment(
@@ -299,7 +299,7 @@ index 8a7031b41..3415c502d 100644
 +}
 +
 +QString
-+LuksTpm2Job::enrolPassword( const QString& device, const QString& passphrase, const QString& password ) const
++LuksEnrollJob::enrolPassword( const QString& device, const QString& passphrase, const QString& password ) const
 +{
 +    Calamares::Utils::Runner enrolment(
 +        withSecrets( { QStringLiteral( "systemd-cryptenroll" ), QStringLiteral( "--password" ), device },
@@ -318,9 +318,9 @@ index 8a7031b41..3415c502d 100644
 +}
 +
  Calamares::JobResult
- LuksTpm2Job::exec()
+ LuksEnrollJob::exec()
  {
-@@ -197,6 +269,40 @@ LuksTpm2Job::exec()
+@@ -197,6 +269,40 @@ LuksEnrollJob::exec()
          }
          cDebug() << "TPM2 token with a PIN enrolled for" << device;
      }
@@ -362,17 +362,17 @@ index 8a7031b41..3415c502d 100644
  }
  
 @@ -204,6 +310,7 @@ void
- LuksTpm2Job::setConfigurationMap( const QVariantMap& configurationMap )
+ LuksEnrollJob::setConfigurationMap( const QVariantMap& configurationMap )
  {
      m_pcrs = Calamares::getString( configurationMap, QStringLiteral( "tpm2Pcrs" ) );
 +    m_recoveryKey = Calamares::getBool( configurationMap, QStringLiteral( "recoveryKey" ), false );
  }
  
- CALAMARES_PLUGIN_FACTORY_DEFINITION( LuksTpm2JobFactory, registerPlugin< LuksTpm2Job >(); )
-diff --git a/src/modules/lukstpm2/LuksTpm2Job.h b/src/modules/lukstpm2/LuksTpm2Job.h
-index dd5b0011f..8f41fe3c3 100644
---- a/src/modules/lukstpm2/LuksTpm2Job.h
-+++ b/src/modules/lukstpm2/LuksTpm2Job.h
+ CALAMARES_PLUGIN_FACTORY_DEFINITION( LuksEnrollJobFactory, registerPlugin< LuksEnrollJob >(); )
+diff --git a/src/modules/luksenroll/LuksEnrollJob.h b/src/modules/luksenroll/LuksEnrollJob.h
+index 5abaa2ed3..c3c6ade2c 100644
+--- a/src/modules/luksenroll/LuksEnrollJob.h
++++ b/src/modules/luksenroll/LuksEnrollJob.h
 @@ -35,8 +35,11 @@ public:
  private:
      QString
@@ -384,11 +384,11 @@ index dd5b0011f..8f41fe3c3 100644
 +    bool m_recoveryKey = false;
  };
  
- CALAMARES_PLUGIN_FACTORY_DECLARATION( LuksTpm2JobFactory )
-diff --git a/src/modules/lukstpm2/Tests.cpp b/src/modules/lukstpm2/Tests.cpp
-index 7d7e7344d..523e373af 100644
---- a/src/modules/lukstpm2/Tests.cpp
-+++ b/src/modules/lukstpm2/Tests.cpp
+ CALAMARES_PLUGIN_FACTORY_DECLARATION( LuksEnrollJobFactory )
+diff --git a/src/modules/luksenroll/Tests.cpp b/src/modules/luksenroll/Tests.cpp
+index 746402df8..a35779b76 100644
+--- a/src/modules/luksenroll/Tests.cpp
++++ b/src/modules/luksenroll/Tests.cpp
 @@ -17,9 +17,13 @@
  
  // Implementation details
@@ -401,7 +401,7 @@ index 7d7e7344d..523e373af 100644
  
 +static const QString key = QStringLiteral( "fhvgkkhn-ctvdrbnh-ijdlrkhe-ghvcjkdr-ugdeubrk-lfkjiktc-vrtfkjcd-bhnnkhgh" );
 +
- class LuksTpm2Tests : public QObject
+ class LuksEnrollTests : public QObject
  {
      Q_OBJECT
 @@ -32,6 +36,9 @@ private Q_SLOTS:
@@ -415,7 +415,7 @@ index 7d7e7344d..523e373af 100644
      void testHasTpm2Token();
  };
 @@ -58,11 +65,51 @@ void
- LuksTpm2Tests::testWithSecrets()
+ LuksEnrollTests::testWithSecrets()
  {
      const QString passphrase = QStringLiteral( " pass \\word\"$x " );
 -    Calamares::Utils::Runner r( withSecrets( { "sh", "-c", "printf '[%s|%s]' \"$PASSWORD\" \"$NEWPIN\"" } ) );
@@ -433,7 +433,7 @@ index 7d7e7344d..523e373af 100644
 +}
 +
 +void
-+LuksTpm2Tests::testRecoveryKeyIn_data()
++LuksEnrollTests::testRecoveryKeyIn_data()
 +{
 +    QTest::addColumn< QString >( "text" );
 +    QTest::addColumn< QString >( "found" );
@@ -451,7 +451,7 @@ index 7d7e7344d..523e373af 100644
 +}
 +
 +void
-+LuksTpm2Tests::testRecoveryKeyIn()
++LuksEnrollTests::testRecoveryKeyIn()
 +{
 +    QFETCH( QString, text );
 +    QFETCH( QString, found );
@@ -460,18 +460,18 @@ index 7d7e7344d..523e373af 100644
 +}
 +
 +void
-+LuksTpm2Tests::testRedactRecoveryKeys()
++LuksEnrollTests::testRedactRecoveryKeys()
 +{
 +    QCOMPARE( redactRecoveryKeys( "a " + key + "\nb " + key ), QStringLiteral( "a <recovery key>\nb <recovery key>" ) );
 +    QCOMPARE( redactRecoveryKeys( QStringLiteral( "no key here" ) ), QStringLiteral( "no key here" ) );
  }
  
  void
-diff --git a/src/modules/lukstpm2/lukstpm2.conf b/src/modules/lukstpm2/lukstpm2.conf
-index 0c9197e8a..1ae02bb30 100644
---- a/src/modules/lukstpm2/lukstpm2.conf
-+++ b/src/modules/lukstpm2/lukstpm2.conf
-@@ -23,3 +23,9 @@
+diff --git a/src/modules/luksenroll/luksenroll.conf b/src/modules/luksenroll/luksenroll.conf
+index ba91b655c..afdf5c397 100644
+--- a/src/modules/luksenroll/luksenroll.conf
++++ b/src/modules/luksenroll/luksenroll.conf
+@@ -24,3 +24,9 @@
  # state) at most. Other PCRs measure the live boot, so the installed
  # system would not unlock with the token.
  tpm2Pcrs: ""
@@ -481,10 +481,10 @@ index 0c9197e8a..1ae02bb30 100644
 +# the finished page takes it, so preservefiles "from: config" between
 +# them would save it.
 +recoveryKey: false
-diff --git a/src/modules/lukstpm2/lukstpm2.schema.yaml b/src/modules/lukstpm2/lukstpm2.schema.yaml
-index ef6b99c38..5b83051b0 100644
---- a/src/modules/lukstpm2/lukstpm2.schema.yaml
-+++ b/src/modules/lukstpm2/lukstpm2.schema.yaml
+diff --git a/src/modules/luksenroll/luksenroll.schema.yaml b/src/modules/luksenroll/luksenroll.schema.yaml
+index 0475d8ac0..a91971f6e 100644
+--- a/src/modules/luksenroll/luksenroll.schema.yaml
++++ b/src/modules/luksenroll/luksenroll.schema.yaml
 @@ -7,3 +7,4 @@ additionalProperties: false
  type: object
  properties:
