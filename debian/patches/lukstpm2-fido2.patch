@@ -1,13 +1,12 @@
 Description: Unlock with a security key (FIDO2) as with the TPM and a PIN
  With fido2Unlock in partition.conf, "Unlock with a security key" shows
  beside "Unlock with the TPM and a PIN"; ticking either clears the
- other. It is greyed out until exactly one key that can unlock a disk is
- plugged in, and asks for the key's PIN only when the key has one. Each
- LUKS volume gets a FIDO2 token, the install asking for a touch; swap is
- enrolled without user presence, so a boot needs one touch and the PIN
- once. systemd-cryptenroll is called over Varlink where it answers, so a
- wrong PIN is tried once; a missed touch is asked for again, three times
- in all. fstab puts fido2-device=auto in crypttab.
+ other, and a field takes the key's PIN if it has one. Each LUKS volume
+ gets a FIDO2 token through systemd-cryptenroll on Varlink, which tries
+ the PIN once; the install asks for a touch, and asks again for a missed
+ one, three times in all. Swap is enrolled without user presence, so a
+ boot needs one touch and the PIN once. fstab puts fido2-device=auto in
+ crypttab.
  .
 Author: Kel Modderman <kelvmod@gmail.com>
 Forwarded: not-yet
@@ -31,7 +30,7 @@ index 174f9238d..5b8c0e1ad 100755
  
          return dict(
 diff --git a/src/modules/lukstpm2/LuksTpm2Job.cpp b/src/modules/lukstpm2/LuksTpm2Job.cpp
-index 3415c502d..d6e10dfa0 100644
+index 3415c502d..36d0f108a 100644
 --- a/src/modules/lukstpm2/LuksTpm2Job.cpp
 +++ b/src/modules/lukstpm2/LuksTpm2Job.cpp
 @@ -11,6 +11,7 @@
@@ -89,52 +88,10 @@ index 3415c502d..d6e10dfa0 100644
  }
  
  /// @brief The systemd-cryptenroll command for @p device
-@@ -50,6 +79,90 @@ enrolCommand( const QString& device, const QString& pcrs, const QString& pinMemo
+@@ -50,6 +79,52 @@ enrolCommand( const QString& device, const QString& pcrs, const QString& pinMemo
      return command << device;
  }
  
-+/// @brief The systemd-cryptenroll command enrolling a FIDO2 token for @p device
-+STATICTEST QStringList
-+fido2Command( const QString& device, bool withPin, bool userPresence )
-+{
-+    const QString yes = QStringLiteral( "yes" );
-+    const QString no = QStringLiteral( "no" );
-+    return { QStringLiteral( "systemd-cryptenroll" ),
-+             QStringLiteral( "--fido2-device=auto" ),
-+             QStringLiteral( "--fido2-with-client-pin=" ) + ( withPin ? yes : no ),
-+             QStringLiteral( "--fido2-with-user-presence=" ) + ( userPresence ? yes : no ),
-+             device };
-+}
-+
-+/** @brief @p command with PASSWORD read from stdin into its environment, and the
-+ * next line, when not empty, as its cryptenroll.fido2-pin credential
-+ *
-+ * systemd-cryptenroll takes a token PIN from no variable, only from a credential
-+ * or a prompt. The credential goes in a directory under @p runDir (/run is a
-+ * tmpfs in the target), removed when the command ends; the command gets
-+ * @p seconds, so that it ends before the Runner gives up on the shell.
-+ */
-+STATICTEST QStringList
-+withFido2Pin( const QStringList& command, const QString& runDir, int seconds )
-+{
-+    const QString script
-+        = QStringLiteral( "IFS= read -r PASSWORD && IFS= read -r FIDO2PIN && export PASSWORD || exit 1\n"
-+                          "d=\n"
-+                          "if [ -n \"$FIDO2PIN\" ]; then\n"
-+                          "  umask 077\n"
-+                          "  d=$(mktemp -d '%1/lukstpm2.XXXXXX') || exit 1\n"
-+                          "  printf %s \"$FIDO2PIN\" > \"$d/cryptenroll.fido2-pin\" || { rm -rf \"$d\"; exit 1; }\n"
-+                          "  export CREDENTIALS_DIRECTORY=\"$d\"\n"
-+                          "fi\n"
-+                          "unset FIDO2PIN\n"
-+                          "timeout %2 \"$@\"; r=$?\n"
-+                          "[ -z \"$d\" ] || rm -rf \"$d\"\n"
-+                          "exit $r\n" )
-+              .arg( runDir )
-+              .arg( seconds );
-+    return QStringList { QStringLiteral( "sh" ), QStringLiteral( "-c" ), script, QStringLiteral( "sh" ) } + command;
-+}
-+
 +/// @brief The io.systemd.CryptEnroll.Enroll parameters enrolling a FIDO2 token for @p device. Key material
 +STATICTEST QString
 +fido2VarlinkParameters( const QString& device, const QString& passphrase, const QString& pin, bool userPresence )
@@ -155,9 +112,11 @@ index 3415c502d..d6e10dfa0 100644
 +STATICTEST bool
 +isKeyMissing( const QString& why )
 +{
-+    // the server's own line comes first in the merged output, over Varlink too
++    // the server's own line comes first in the merged output, over Varlink too;
++    // FidoDeviceNotFound also stands for more than one key, which waiting does not fix
 +    return why.contains( QStringLiteral( "No FIDO devices found" ) )
-+        || why.contains( QStringLiteral( "FidoDeviceNotFound" ) );
++        || ( why.contains( QStringLiteral( "FidoDeviceNotFound" ) )
++             && !why.contains( QStringLiteral( "More than one FIDO device" ) ) );
 +}
 +
 +/// @brief Does @p why (a failed enrolment) say the key was not touched, or not there, in time?
@@ -168,11 +127,13 @@ index 3415c502d..d6e10dfa0 100644
 +        || why.contains( QStringLiteral( "Token action timeout" ) );
 +}
 +
-+/// @brief Does @p why (a failed enrolment) say the key refused its PIN?
++/// @brief Does @p why (a failed enrolment) say the key wants its PIN, or refused it?
 +STATICTEST bool
 +isPinRefused( const QString& why )
 +{
-+    return why.contains( QStringLiteral( "PIN incorrect" ) )
++    // no PIN given to a key with one: the Varlink server asks nobody
++    return why.contains( QStringLiteral( "PIN querying disabled" ) )
++        || why.contains( QStringLiteral( "PIN incorrect" ) )
 +        || why.contains( QStringLiteral( "PIN is currently blocked" ) )
 +        || why.contains( QStringLiteral( "PIN of security token is blocked" ) );
 +}
@@ -180,7 +141,7 @@ index 3415c502d..d6e10dfa0 100644
  /// @brief @p command with the variables @p names read from stdin, a line each, into its environment
  STATICTEST QStringList
  withSecrets( const QStringList& command, const QStringList& names )
-@@ -86,9 +199,9 @@ redactRecoveryKeys( QString text )
+@@ -86,9 +161,9 @@ redactRecoveryKeys( QString text )
      return text.replace( recoveryKeyShape(), QStringLiteral( "<recovery key>" ) );
  }
  
@@ -192,7 +153,7 @@ index 3415c502d..d6e10dfa0 100644
  {
      const int first = dump.indexOf( '{' );
      const int last = dump.lastIndexOf( '}' );
-@@ -102,7 +215,7 @@ hasTpm2Token( const QString& dump )
+@@ -102,7 +177,7 @@ hasTpm2Token( const QString& dump )
                                     .toObject();
      for ( auto it = tokens.constBegin(); it != tokens.constEnd(); ++it )
      {
@@ -201,7 +162,7 @@ index 3415c502d..d6e10dfa0 100644
          {
              return true;
          }
-@@ -149,13 +262,67 @@ LuksTpm2Job::enrol( const QString& device,
+@@ -149,13 +224,56 @@ LuksTpm2Job::enrol( const QString& device,
                                       QStringLiteral( "--dump-json-metadata" ),
                                       device } );
      dump.setLocation( targetLocation() ).setTimeout( std::chrono::seconds( 30 ) );
@@ -214,11 +175,7 @@ index 3415c502d..d6e10dfa0 100644
  }
  
 +QString
-+LuksTpm2Job::enrolFido2( const QString& device,
-+                         const QString& passphrase,
-+                         const QString& pin,
-+                         bool userPresence,
-+                         bool varlink ) const
++LuksTpm2Job::enrolFido2( const QString& device, const QString& passphrase, const QString& pin, bool userPresence ) const
 +{
 +    if ( device.isEmpty() || passphrase.isEmpty() )
 +    {
@@ -229,30 +186,23 @@ index 3415c502d..d6e10dfa0 100644
 +        return QStringLiteral( "a newline in the passphrase or PIN" );
 +    }
 +
-+    // over Varlink the PIN is tried once; on the command line a wrong one is tried until the key blocks
-+    const QStringList command = varlink
-+        ? QStringList { QStringLiteral( "varlinkctl" ),
-+                        QStringLiteral( "call" ),
-+                        QStringLiteral( "--more" ),
-+                        // idle time, and with --more only one notice comes: two slow touches outlast 45 s
-+                        QStringLiteral( "--timeout=110" ),
-+                        QStringLiteral( "/usr/bin/systemd-cryptenroll" ),
-+                        QStringLiteral( "io.systemd.CryptEnroll.Enroll" ),
-+                        QStringLiteral( "-" ) }
-+        : withFido2Pin( fido2Command( device, !pin.isEmpty(), userPresence ), QStringLiteral( "/run" ), 110 );
-+    Calamares::Utils::Runner enrolment( command );
++    // over Varlink the PIN goes in the parameters and is tried once (systemd 262 and later); the command
++    // line reads no PIN from the environment, and tries a wrong one until the key blocks
++    Calamares::Utils::Runner enrolment( { QStringLiteral( "varlinkctl" ),
++                                          QStringLiteral( "call" ),
++                                          QStringLiteral( "--more" ),
++                                          // idle time, with one notice: two slow touches outlast the 45 s default
++                                          QStringLiteral( "--timeout=110" ),
++                                          QStringLiteral( "/usr/bin/systemd-cryptenroll" ),
++                                          QStringLiteral( "io.systemd.CryptEnroll.Enroll" ),
++                                          QStringLiteral( "-" ) } );
 +    enrolment.setLocation( targetLocation() )
 +        .setTimeout( std::chrono::seconds( 120 ) )
-+        .setInput( varlink ? fido2VarlinkParameters( device, passphrase, pin, userPresence )
-+                           : passphrase + '\n' + pin + '\n' );
++        .setInput( fido2VarlinkParameters( device, passphrase, pin, userPresence ) );
 +    const auto r = enrolment.run();
 +    if ( r.getExitCode() != 0 )
 +    {
-+        return QStringLiteral( "%1 exited %2: %3" )
-+            .arg( command.first() == QStringLiteral( "sh" ) ? QStringLiteral( "systemd-cryptenroll" )
-+                                                            : command.first() )
-+            .arg( r.getExitCode() )
-+            .arg( r.getOutput() );
++        return QStringLiteral( "varlinkctl exited %1: %2" ).arg( r.getExitCode() ).arg( r.getOutput() );
 +    }
 +
 +    Calamares::Utils::Runner dump( { QStringLiteral( "cryptsetup" ),
@@ -270,7 +220,7 @@ index 3415c502d..d6e10dfa0 100644
  QString
  LuksTpm2Job::enrolRecoveryKey( const QString& device, const QString& passphrase, QString& key ) const
  {
-@@ -210,21 +377,31 @@ LuksTpm2Job::exec()
+@@ -210,21 +328,31 @@ LuksTpm2Job::exec()
      }
  
      const QString pin = Calamares::String::obscure( gs->value( QStringLiteral( "luksTpm2Pin" ) ).toString() );
@@ -305,7 +255,7 @@ index 3415c502d..d6e10dfa0 100644
          return Calamares::JobResult::ok();
      }
  
-@@ -232,14 +409,14 @@ LuksTpm2Job::exec()
+@@ -232,14 +360,14 @@ LuksTpm2Job::exec()
      if ( QFile::exists( root + QStringLiteral( "/crypto_keyfile.bin" ) ) )
      {
          cWarning() << "There is a key file in the target, so the bootloader unlocks LUKS itself.";
@@ -326,25 +276,14 @@ index 3415c502d..d6e10dfa0 100644
      {
          Calamares::Utils::Runner help( { QStringLiteral( "systemd-cryptenroll" ), QStringLiteral( "--help" ) } );
          help.setLocation( targetLocation() ).setTimeout( std::chrono::seconds( 10 ) );
-@@ -253,22 +430,76 @@ LuksTpm2Job::exec()
+@@ -253,22 +381,61 @@ LuksTpm2Job::exec()
              pinMemory = QStringLiteral( "1G" );
          }
      }
 -    for ( const QVariant& partition : std::as_const( wanted ) )
-+    bool varlink = false;
-+    if ( fido2 )
++    for ( int i = 0; i < wanted.size(); ++i )
      {
 -        const QVariantMap map = partition.toMap();
-+        Calamares::Utils::Runner introspect( { QStringLiteral( "varlinkctl" ),
-+                                               QStringLiteral( "introspect" ),
-+                                               QStringLiteral( "/usr/bin/systemd-cryptenroll" ),
-+                                               QStringLiteral( "io.systemd.CryptEnroll" ) } );
-+        introspect.setLocation( targetLocation() ).setTimeout( std::chrono::seconds( 10 ) );
-+        varlink = introspect.run().getExitCode() == 0;
-+        cDebug() << "FIDO2 tokens are enrolled over" << ( varlink ? "Varlink" : "the command line" );
-+    }
-+    for ( int i = 0; i < wanted.size(); ++i )
-+    {
 +        const QVariantMap map = wanted.at( i ).toMap();
          const QString device = map.value( QStringLiteral( "device" ) ).toString();
 -        const QString why = enrol( device, map.value( QStringLiteral( "luksPassphrase" ) ).toString(), pin, pinMemory );
@@ -355,16 +294,16 @@ index 3415c502d..d6e10dfa0 100644
 +            // a touch for the root at boot; swap follows it without one, the PIN cached
 +            const bool userPresence = map.value( QStringLiteral( "fs" ) ).toString() != QStringLiteral( "linuxswap" );
 +            // a touch missed, or the key out, is asked for again, three times in all
++            const QString touchAgain
++                = tr( "No touch yet: plug in your security key and touch it when it blinks (%1 of %2)…", "@status" );
 +            for ( int attempt = 1;; ++attempt )
 +            {
 +                setStatus( ( attempt == 1 ? tr( "Touch your security key when it blinks (%1 of %2)…", "@status" )
-+                                          : tr( "No touch yet: plug in your security key and touch it when it "
-+                                                "blinks (%1 of %2)…",
-+                                                "@status" ) )
++                                          : touchAgain )
 +                               .arg( i + 1 )
 +                               .arg( wanted.size() ),
 +                           qreal( i ) / wanted.size() );
-+                why = enrolFido2( device, passphrase, fido2Pin, userPresence, varlink );
++                why = enrolFido2( device, passphrase, fido2Pin, userPresence );
 +                if ( why.isEmpty() || attempt == 3 || !isTouchMissed( why ) )
 +                {
 +                    break;
@@ -373,11 +312,7 @@ index 3415c502d..d6e10dfa0 100644
 +                // a key pulled out fails at once: time to plug it back in
 +                if ( isKeyMissing( why ) )
 +                {
-+                    setStatus( tr( "No touch yet: plug in your security key and touch it when it blinks (%1 of %2)…",
-+                                   "@status" )
-+                                   .arg( i + 1 )
-+                                   .arg( wanted.size() ),
-+                               qreal( i ) / wanted.size() );
++                    setStatus( touchAgain.arg( i + 1 ).arg( wanted.size() ), qreal( i ) / wanted.size() );
 +                    QThread::sleep( 10 );
 +                }
 +            }
@@ -394,7 +329,7 @@ index 3415c502d..d6e10dfa0 100644
 -                tr( "No TPM2 token could be enrolled for %1. Install again without the TPM option.", "@info" )
 +            cWarning() << token << "token for" << device << "failed:" << why;
 +            const QString detail = fido2 && isPinRefused( why )
-+                ? tr( "The security key did not take its PIN for %1. Install again with the key's PIN, or "
++                ? tr( "The security key needs its PIN for %1. Install again with the key's PIN, or "
 +                      "without the security key option.",
 +                      "@info" )
 +                      .arg( device )
@@ -412,7 +347,7 @@ index 3415c502d..d6e10dfa0 100644
      if ( !m_recoveryKey )
      {
          return Calamares::JobResult::ok();
-@@ -294,11 +525,9 @@ LuksTpm2Job::exec()
+@@ -294,11 +461,9 @@ LuksTpm2Job::exec()
          if ( !why.isEmpty() )
          {
              cWarning() << "Recovery key for" << device << "failed:" << why;
@@ -428,7 +363,7 @@ index 3415c502d..d6e10dfa0 100644
          cDebug() << "Recovery key enrolled for" << device;
      }
 diff --git a/src/modules/lukstpm2/LuksTpm2Job.h b/src/modules/lukstpm2/LuksTpm2Job.h
-index 8f41fe3c3..6cec5b6db 100644
+index 8f41fe3c3..0bcaf698c 100644
 --- a/src/modules/lukstpm2/LuksTpm2Job.h
 +++ b/src/modules/lukstpm2/LuksTpm2Job.h
 @@ -14,10 +14,11 @@
@@ -452,15 +387,11 @@ index 8f41fe3c3..6cec5b6db 100644
  
      Calamares::JobResult exec() override;
  
-@@ -35,11 +37,19 @@ public:
+@@ -35,11 +37,15 @@ public:
  private:
      QString
      enrol( const QString& device, const QString& passphrase, const QString& pin, const QString& pinMemory ) const;
-+    QString enrolFido2( const QString& device,
-+                        const QString& passphrase,
-+                        const QString& pin,
-+                        bool userPresence,
-+                        bool varlink ) const;
++    QString enrolFido2( const QString& device, const QString& passphrase, const QString& pin, bool userPresence ) const;
 +    void setStatus( const QString& status, qreal done );
      QString enrolRecoveryKey( const QString& device, const QString& passphrase, QString& key ) const;
      QString enrolPassword( const QString& device, const QString& passphrase, const QString& password ) const;
@@ -473,28 +404,24 @@ index 8f41fe3c3..6cec5b6db 100644
  
  CALAMARES_PLUGIN_FACTORY_DECLARATION( LuksTpm2JobFactory )
 diff --git a/src/modules/lukstpm2/Tests.cpp b/src/modules/lukstpm2/Tests.cpp
-index 523e373af..9360064ea 100644
+index 523e373af..e9925939a 100644
 --- a/src/modules/lukstpm2/Tests.cpp
 +++ b/src/modules/lukstpm2/Tests.cpp
-@@ -10,6 +10,10 @@
+@@ -10,6 +10,8 @@
  #include "utils/Logger.h"
  #include "utils/Runner.h"
  
-+#include <QDir>
 +#include <QJsonDocument>
 +#include <QJsonObject>
-+#include <QTemporaryDir>
  #include <QtTest/QtTest>
  
  #undef STATICTEST
-@@ -20,7 +24,16 @@ STATICTEST QStringList enrolCommand( const QString& device, const QString& pcrs,
+@@ -20,7 +22,14 @@ STATICTEST QStringList enrolCommand( const QString& device, const QString& pcrs,
  STATICTEST QStringList withSecrets( const QStringList& command, const QStringList& names );
  STATICTEST QString recoveryKeyIn( const QString& text );
  STATICTEST QString redactRecoveryKeys( QString text );
 -STATICTEST bool hasTpm2Token( const QString& dump );
 +STATICTEST bool hasToken( const QString& dump, const QString& type );
-+STATICTEST QStringList fido2Command( const QString& device, bool withPin, bool userPresence );
-+STATICTEST QStringList withFido2Pin( const QStringList& command, const QString& runDir, int seconds );
 +STATICTEST QString fido2VarlinkParameters( const QString& device,
 +                                           const QString& passphrase,
 +                                           const QString& pin,
@@ -505,7 +432,7 @@ index 523e373af..9360064ea 100644
  
  static const QString key = QStringLiteral( "fhvgkkhn-ctvdrbnh-ijdlrkhe-ghvcjkdr-ugdeubrk-lfkjiktc-vrtfkjcd-bhnnkhgh" );
  
-@@ -39,8 +52,12 @@ private Q_SLOTS:
+@@ -39,8 +48,10 @@ private Q_SLOTS:
      void testRecoveryKeyIn_data();
      void testRecoveryKeyIn();
      void testRedactRecoveryKeys();
@@ -513,14 +440,12 @@ index 523e373af..9360064ea 100644
 -    void testHasTpm2Token();
 +    void testHasToken_data();
 +    void testHasToken();
-+    void testFido2Command();
-+    void testWithFido2Pin();
 +    void testFido2VarlinkParameters();
 +    void testIsTouchMissed();
  };
  
  void
-@@ -113,28 +130,133 @@ LuksTpm2Tests::testRedactRecoveryKeys()
+@@ -113,28 +124,88 @@ LuksTpm2Tests::testRedactRecoveryKeys()
  }
  
  void
@@ -563,57 +488,6 @@ index 523e373af..9360064ea 100644
  
 -    QCOMPARE( hasTpm2Token( dump ), found );
 +    QCOMPARE( hasToken( dump, type ), found );
-+}
-+
-+void
-+LuksTpm2Tests::testFido2Command()
-+{
-+    const QString device = QStringLiteral( "/dev/vda2" );
-+    QCOMPARE( fido2Command( device, true, true ),
-+              QStringList( { "systemd-cryptenroll",
-+                             "--fido2-device=auto",
-+                             "--fido2-with-client-pin=yes",
-+                             "--fido2-with-user-presence=yes",
-+                             device } ) );
-+    QCOMPARE( fido2Command( device, false, false ).mid( 2, 2 ),
-+              QStringList( { "--fido2-with-client-pin=no", "--fido2-with-user-presence=no" } ) );
-+}
-+
-+void
-+LuksTpm2Tests::testWithFido2Pin()
-+{
-+    QTemporaryDir run;
-+    QVERIFY( run.isValid() );
-+    const QString passphrase = QStringLiteral( " pass \\word\"$x " );
-+    // what the command sees: the passphrase, the credential and its mode, and how many are left in the run dir
-+    const QStringList show { "sh",
-+                             "-c",
-+                             "printf '[%s|%s|%s|%s]' \"$PASSWORD\" \"$FIDO2PIN\" "
-+                             "\"$(cat \"$CREDENTIALS_DIRECTORY/cryptenroll.fido2-pin\" 2>/dev/null)\" "
-+                             "\"$(stat -c %a \"$CREDENTIALS_DIRECTORY/cryptenroll.fido2-pin\" 2>/dev/null)\"" };
-+
-+    Calamares::Utils::Runner r( withFido2Pin( show, run.path(), 110 ) );
-+    r.setInput( passphrase + "\n12 34\n" );
-+    const auto result = r.run();
-+    QCOMPARE( result.getExitCode(), 0 );
-+    QCOMPARE( result.getOutput(), "[" + passphrase + "||12 34|600]" );
-+    QCOMPARE( QDir( run.path() ).entryList( QDir::NoDotAndDotDot | QDir::AllEntries ), QStringList() );
-+
-+    Calamares::Utils::Runner none( withFido2Pin( show, run.path(), 110 ) );
-+    none.setInput( passphrase + "\n\n" );
-+    QCOMPARE( none.run().getOutput(), "[" + passphrase + "|||]" );
-+
-+    // the command's exit status comes through, and the credential still goes
-+    Calamares::Utils::Runner fails( withFido2Pin( { "sh", "-c", "exit 3" }, run.path(), 110 ) );
-+    fails.setInput( passphrase + "\n1234\n" );
-+    QCOMPARE( fails.run().getExitCode(), 3 );
-+    QCOMPARE( QDir( run.path() ).entryList( QDir::NoDotAndDotDot | QDir::AllEntries ), QStringList() );
-+
-+    // a command that outlives its time is stopped, and the credential goes
-+    Calamares::Utils::Runner slow( withFido2Pin( { "sleep", "30" }, run.path(), 1 ) );
-+    slow.setInput( passphrase + "\n1234\n" );
-+    QCOMPARE( slow.run().getExitCode(), 124 );
-+    QCOMPARE( QDir( run.path() ).entryList( QDir::NoDotAndDotDot | QDir::AllEntries ), QStringList() );
 +}
 +
 +void
@@ -660,49 +534,46 @@ index 523e373af..9360064ea 100644
 +    QVERIFY( isPinRefused( "systemd-cryptenroll exited 1: PIN incorrect, please try again." ) );
 +    QVERIFY( isPinRefused( "varlinkctl exited 1: Token PIN is currently blocked, please remove and reinsert token." ) );
 +    QVERIFY( !isPinRefused( "varlinkctl exited 1: io.systemd.CryptEnroll.PasswordIncorrect" ) );
++    // a key with a PIN, and none given
++    QVERIFY( isPinRefused( "varlinkctl exited 1: PIN querying disabled via 'headless' option.\nMethod call failed: "
++                           "io.systemd.CryptEnroll.PasswordRequired" ) );
++    // two keys: no wait, it is not a missing one
++    QVERIFY( !isKeyMissing( "varlinkctl exited 1: More than one FIDO device found.\nMethod call failed: "
++                            "io.systemd.CryptEnroll.FidoDeviceNotFound" ) );
  }
  
  QTEST_GUILESS_MAIN( LuksTpm2Tests )
 diff --git a/src/modules/lukstpm2/lukstpm2.conf b/src/modules/lukstpm2/lukstpm2.conf
-index 1ae02bb30..dd2307afd 100644
+index 1ae02bb30..0e0265f5e 100644
 --- a/src/modules/lukstpm2/lukstpm2.conf
 +++ b/src/modules/lukstpm2/lukstpm2.conf
-@@ -3,7 +3,10 @@
+@@ -3,8 +3,13 @@
  #
  # Enrols a TPM2 token with a PIN in the LUKS2 header of each encrypted
  # partition the partition module marked for it ("Unlock with the TPM and a
 -# PIN", see tpm2Unlock in partition.conf), beside its passphrase. If a
+-# token cannot be enrolled, the installation fails.
 +# PIN", see tpm2Unlock in partition.conf), beside its passphrase; or, for
 +# "Unlock with a security key" (fido2Unlock), a FIDO2 token, the user
 +# touching the key for each volume. Swap is enrolled without the touch, so
-+# a boot asks for one touch, and the key's PIN once if it has one. If a
- # token cannot be enrolled, the installation fails.
++# a boot asks for one touch, and the key's PIN once if it has one. That
++# needs systemd-cryptenroll on Varlink (systemd 262 and later), which takes
++# the key's PIN and tries it once. If a token cannot be enrolled, the
++# installation fails.
  #
  # Put it in the exec sequence after luksbootkeyfile and fstab, which writes
-diff --git a/src/modules/partition/CMakeLists.txt b/src/modules/partition/CMakeLists.txt
-index 7aaffa056..afee232b0 100644
---- a/src/modules/partition/CMakeLists.txt
-+++ b/src/modules/partition/CMakeLists.txt
-@@ -68,6 +68,7 @@ if(KPMcore_FOUND)
-             core/PartitionLayout.cpp
-             core/PartitionModel.cpp
-             core/PartUtils.cpp
-+            core/Fido2.cpp
-             core/Tpm2.cpp
-             gui/BootInfoWidget.cpp
-             gui/ChoicePage.cpp
+ # tpm2-device=auto into crypttab, and before the initramfs module (dracut).
 diff --git a/src/modules/partition/Config.cpp b/src/modules/partition/Config.cpp
-index d4b783df4..da514a81a 100644
+index d4b783df4..90747e1aa 100644
 --- a/src/modules/partition/Config.cpp
 +++ b/src/modules/partition/Config.cpp
-@@ -431,6 +431,18 @@ Config::isTpm2UnlockOffered() const
+@@ -431,6 +431,17 @@ Config::isTpm2UnlockOffered() const
                                                        qMax( 1, m_layoutEncrypted ) + ( choiceSwap ? 1 : 0 ) ) );
  }
  
 +bool
 +Config::isFido2UnlockOffered() const
 +{
-+    // whether a key is plugged in is the partition page's to show
 +    return Tpm2::isUnlockOffered( m_fido2Unlock,
 +                                  m_luksFileSystemType == LuksGeneration::Luks2,
 +                                  PartUtils::isEfiSystem(),
@@ -714,7 +585,7 @@ index d4b783df4..da514a81a 100644
  void
  Config::setConfigurationMap( const QVariantMap& configurationMap )
  {
-@@ -463,6 +475,7 @@ Config::setConfigurationMap( const QVariantMap& configurationMap )
+@@ -463,6 +474,7 @@ Config::setConfigurationMap( const QVariantMap& configurationMap )
      m_preCheckEncryption = Calamares::getBool( configurationMap, "preCheckEncryption", false );
      m_showNotEncryptedBootMessage = Calamares::getBool( configurationMap, "showNotEncryptedBootMessage", true );
      m_tpm2Unlock = Calamares::getBool( configurationMap, "tpm2Unlock", false );
@@ -722,7 +593,7 @@ index d4b783df4..da514a81a 100644
      m_tpm2PinMinLength = qMax( 1, int( Calamares::getInteger( configurationMap, "tpm2PinMinLength", 4 ) ) );
      m_efiBootLoader = Calamares::getString( configurationMap, "efiBootLoader" );
      m_efiBootLoaderVar = Calamares::getString( configurationMap, "efiBootLoaderVar" );
-@@ -477,9 +490,10 @@ Config::setConfigurationMap( const QVariantMap& configurationMap )
+@@ -477,9 +489,10 @@ Config::setConfigurationMap( const QVariantMap& configurationMap )
              ++m_layoutEncrypted;
          }
      }
@@ -775,197 +646,6 @@ index c2045e81d..fbc3a7566 100644
      }
  
      const auto* branding = Calamares::Branding::instance();
-diff --git a/src/modules/partition/core/Fido2.cpp b/src/modules/partition/core/Fido2.cpp
-new file mode 100644
-index 000000000..2e17ff88c
---- /dev/null
-+++ b/src/modules/partition/core/Fido2.cpp
-@@ -0,0 +1,132 @@
-+/* === This file is part of Calamares - <https://calamares.io> ===
-+ *
-+ *   SPDX-FileCopyrightText: 2026 Kel Modderman <kelvmod@gmail.com>
-+ *   SPDX-License-Identifier: GPL-3.0-or-later
-+ *
-+ *   Calamares is Free Software: see the License-Identifier above.
-+ *
-+ */
-+
-+#include "Fido2.h"
-+
-+#include "utils/Runner.h"
-+
-+#include <QDir>
-+#include <QFile>
-+#include <QRegularExpression>
-+
-+namespace Fido2
-+{
-+
-+bool
-+isFidoDescriptor( const QByteArray& descriptor )
-+{
-+    // short items: a prefix byte with the size in its low two bits (0, 1, 2 or 4
-+    // bytes of data); 0xFE starts a long item. Usage Page is global item tag 0.
-+    const auto* d = reinterpret_cast< const unsigned char* >( descriptor.constData() );
-+    const int n = descriptor.size();
-+    int i = 0;
-+    while ( i < n )
-+    {
-+        const unsigned char prefix = d[ i ];
-+        if ( prefix == 0xFE )
-+        {
-+            if ( i + 1 >= n )
-+            {
-+                return false;
-+            }
-+            i += 3 + d[ i + 1 ];
-+            continue;
-+        }
-+        const int size = ( prefix & 0x03 ) == 3 ? 4 : ( prefix & 0x03 );
-+        if ( i + size >= n )
-+        {
-+            return false;
-+        }
-+        if ( ( prefix & 0xFC ) == 0x04 )
-+        {
-+            quint32 page = 0;
-+            for ( int b = size; b > 0; --b )
-+            {
-+                page = ( page << 8 ) | d[ i + b ];
-+            }
-+            if ( page == 0xF1D0 )
-+            {
-+                return true;
-+            }
-+        }
-+        i += 1 + size;
-+    }
-+    return false;
-+}
-+
-+QStringList
-+tokenDevices( const QString& sysRoot )
-+{
-+    QStringList devices;
-+    const QDir hidraw( sysRoot + QStringLiteral( "/class/hidraw" ) );
-+    for ( const QString& name : hidraw.entryList( QDir::Dirs | QDir::System | QDir::NoDotAndDotDot, QDir::Name ) )
-+    {
-+        QFile descriptor( hidraw.filePath( name ) + QStringLiteral( "/device/report_descriptor" ) );
-+        if ( descriptor.open( QIODevice::ReadOnly ) && isFidoDescriptor( descriptor.readAll() ) )
-+        {
-+            devices << name;
-+        }
-+    }
-+    return devices;
-+}
-+
-+bool
-+isTokenPresent( const QString& sysRoot )
-+{
-+    return !tokenDevices( sysRoot ).isEmpty();
-+}
-+
-+Tokens
-+parseList( const QString& output )
-+{
-+    // PATH MANUFACTURER PRODUCT COMPATIBLE RK CLIENTPIN UP UV ALWAYSUV; the
-+    // names may hold spaces, the last six are marks (+ and - in the C locale)
-+    Tokens tokens;
-+    bool table = false;
-+    for ( const QString& line : output.split( '\n' ) )
-+    {
-+        const QString row = line.trimmed();
-+        if ( !table )
-+        {
-+            table = row.startsWith( QStringLiteral( "PATH" ), Qt::CaseInsensitive );
-+            continue;
-+        }
-+        if ( row.isEmpty() )
-+        {
-+            break;  // the legend follows
-+        }
-+        const QStringList fields = row.split( QRegularExpression( QStringLiteral( "\\s+" ) ) );
-+        if ( fields.size() < 7 )
-+        {
-+            continue;
-+        }
-+        const auto yes
-+            = []( const QString& mark ) { return mark == QStringLiteral( "+" ) || mark == QStringLiteral( "✓" ); };
-+        const QStringList marks = fields.mid( fields.size() - 6 );
-+        ++tokens.count;
-+        if ( yes( marks.at( 0 ) ) )
-+        {
-+            ++tokens.usable;
-+            tokens.clientPin = tokens.clientPin || yes( marks.at( 2 ) );
-+        }
-+    }
-+    return tokens;
-+}
-+
-+Tokens
-+listTokens()
-+{
-+    Calamares::Utils::Runner list(
-+        { QStringLiteral( "systemd-cryptenroll" ), QStringLiteral( "--fido2-device=list" ) } );
-+    // on the GUI thread, when a key comes or goes
-+    list.setTimeout( std::chrono::seconds( 3 ) );
-+    return parseList( list.run().getOutput() );
-+}
-+
-+}  // namespace Fido2
-diff --git a/src/modules/partition/core/Fido2.h b/src/modules/partition/core/Fido2.h
-new file mode 100644
-index 000000000..b84e0e8d3
---- /dev/null
-+++ b/src/modules/partition/core/Fido2.h
-@@ -0,0 +1,47 @@
-+/* === This file is part of Calamares - <https://calamares.io> ===
-+ *
-+ *   SPDX-FileCopyrightText: 2026 Kel Modderman <kelvmod@gmail.com>
-+ *   SPDX-License-Identifier: GPL-3.0-or-later
-+ *
-+ *   Calamares is Free Software: see the License-Identifier above.
-+ *
-+ */
-+
-+/// @brief Unlocking LUKS with a FIDO2 security key: offered here, set up by fstab and lukstpm2
-+
-+#ifndef PARTITION_CORE_FIDO2_H
-+#define PARTITION_CORE_FIDO2_H
-+
-+#include <QByteArray>
-+#include <QString>
-+#include <QStringList>
-+
-+namespace Fido2
-+{
-+
-+/// @brief Does HID report descriptor @p descriptor declare the FIDO Alliance usage page (0xF1D0)?
-+bool isFidoDescriptor( const QByteArray& descriptor );
-+
-+/// @brief The hidraw devices under @p sysRoot with a FIDO report descriptor, such as hidraw5
-+QStringList tokenDevices( const QString& sysRoot = QStringLiteral( "/sys" ) );
-+
-+/// @brief Is a FIDO2 security key plugged in?
-+bool isTokenPresent( const QString& sysRoot = QStringLiteral( "/sys" ) );
-+
-+/// @brief The security keys plugged in, as systemd-cryptenroll sees them
-+struct Tokens
-+{
-+    int count = 0;  ///< FIDO2 devices
-+    int usable = 0;  ///< of those, the ones with hmac-secret, which can unlock a disk
-+    bool clientPin = false;  ///< a usable one has a PIN set
-+};
-+
-+/// @brief Reads `systemd-cryptenroll --fido2-device=list` output @p output
-+Tokens parseList( const QString& output );
-+
-+/// @brief Runs `systemd-cryptenroll --fido2-device=list` here, in the live system
-+Tokens listTokens();
-+
-+}  // namespace Fido2
-+
-+#endif
 diff --git a/src/modules/partition/gui/ChoicePage.cpp b/src/modules/partition/gui/ChoicePage.cpp
 index afe0c9508..522a4077f 100644
 --- a/src/modules/partition/gui/ChoicePage.cpp
@@ -997,26 +677,10 @@ index afe0c9508..522a4077f 100644
      if ( m_config->installChoice() == InstallChoice::Alongside )
      {
 diff --git a/src/modules/partition/gui/EncryptWidget.cpp b/src/modules/partition/gui/EncryptWidget.cpp
-index 39c296bc6..d0ad4ee43 100644
+index 39c296bc6..4b5a64a3b 100644
 --- a/src/modules/partition/gui/EncryptWidget.cpp
 +++ b/src/modules/partition/gui/EncryptWidget.cpp
-@@ -13,6 +13,7 @@
- 
- #include "ui_EncryptWidget.h"
- 
-+#include "core/Fido2.h"
- #include "core/Tpm2.h"
- 
- #include "Branding.h"
-@@ -20,6 +21,7 @@
- #include "utils/Retranslator.h"
- 
- #include <QSignalBlocker>
-+#include <QTimer>
- 
- constexpr int ZFS_MIN_LENGTH = 8;
- 
-@@ -72,9 +74,19 @@ EncryptWidget::EncryptWidget( QWidget* parent )
+@@ -72,9 +72,13 @@ EncryptWidget::EncryptWidget( QWidget* parent )
          m_ui->m_tpm2CheckBox, Calamares::checkBoxStateChangedSignal, this, &EncryptWidget::onTpm2CheckBoxStateChanged );
      connect( m_ui->m_pinLineEdit, &QLineEdit::textEdited, this, &EncryptWidget::onPassphraseEdited );
      connect( m_ui->m_pinConfirmLineEdit, &QLineEdit::textEdited, this, &EncryptWidget::onPassphraseEdited );
@@ -1024,12 +688,6 @@ index 39c296bc6..d0ad4ee43 100644
 +             Calamares::checkBoxStateChangedSignal,
 +             this,
 +             &EncryptWidget::onFido2CheckBoxStateChanged );
-+    connect( m_ui->m_fido2PinLineEdit, &QLineEdit::textEdited, this, &EncryptWidget::onPassphraseEdited );
-+    connect( m_ui->m_fido2PinConfirmLineEdit, &QLineEdit::textEdited, this, &EncryptWidget::onPassphraseEdited );
-+    // a key plugged in or pulled out while the row shows
-+    m_fido2Timer = new QTimer( this );
-+    m_fido2Timer->setInterval( 2000 );
-+    connect( m_fido2Timer, &QTimer::timeout, this, &EncryptWidget::onFido2Poll );
  
      m_lineHeight = m_ui->m_passphraseLineEdit->height();
 -    updateTpm2Row();  // Fixes the height, to avoid jumping up and down
@@ -1037,36 +695,18 @@ index 39c296bc6..d0ad4ee43 100644
      updateState();
  
      CALAMARES_RETRANSLATE_SLOT( &EncryptWidget::retranslate );
-@@ -107,7 +119,10 @@ EncryptWidget::reset( bool checkVisible )
+@@ -107,7 +111,9 @@ EncryptWidget::reset( bool checkVisible )
      m_ui->m_tpm2CheckBox->setChecked( false );
      m_ui->m_pinLineEdit->clear();
      m_ui->m_pinConfirmLineEdit->clear();
 -    updateTpm2Row();
 +    m_ui->m_fido2CheckBox->setChecked( false );
 +    m_ui->m_fido2PinLineEdit->clear();
-+    m_ui->m_fido2PinConfirmLineEdit->clear();
 +    updateUnlockRows();
  }
  
  EncryptWidget::Encryption
-@@ -134,6 +149,16 @@ EncryptWidget::state() const
-                     newState = Encryption::Unconfirmed;
-                 }
-             }
-+            if ( isFido2Checked() && m_fido2Tokens.clientPin )
-+            {
-+                // a FIDO2 PIN is at least 4 characters
-+                const auto pin = Tpm2::checkPin(
-+                    m_ui->m_fido2PinLineEdit->text(), m_ui->m_fido2PinConfirmLineEdit->text(), QString(), 4 );
-+                if ( pin != Tpm2::PinState::Ok )
-+                {
-+                    newState = Encryption::Unconfirmed;
-+                }
-+            }
-         }
-         else
-         {
-@@ -178,7 +203,7 @@ EncryptWidget::setTpm2Offered( bool offered, int pinMinLength )
+@@ -178,7 +184,7 @@ EncryptWidget::setTpm2Offered( bool offered, int pinMinLength )
          const QSignalBlocker blocker( m_ui->m_tpm2CheckBox );
          m_ui->m_tpm2CheckBox->setChecked( false );
      }
@@ -1075,13 +715,17 @@ index 39c296bc6..d0ad4ee43 100644
      // no stateChanged: ChoicePage calls this holding its preview lock
      updateState( false );
  }
-@@ -203,16 +228,127 @@ EncryptWidget::tpm2Pin() const
+@@ -203,16 +209,57 @@ EncryptWidget::tpm2Pin() const
  }
  
  void
 -EncryptWidget::updateTpm2Row()
 +EncryptWidget::setFido2Offered( bool offered )
-+{
+ {
+-    // the row comes with the passphrase fields, the PIN fields with the box
+-    const bool row = m_tpm2Offered && m_filesystem != FileSystem::Zfs && !m_ui->m_passphraseLineEdit->isHidden();
+-    const bool pin = row && m_ui->m_tpm2CheckBox->isChecked();
+-    m_ui->m_tpm2CheckBox->setVisible( row );
 +    if ( offered == m_fido2Offered )
 +    {
 +        return;
@@ -1092,8 +736,6 @@ index 39c296bc6..d0ad4ee43 100644
 +        const QSignalBlocker blocker( m_ui->m_fido2CheckBox );
 +        m_ui->m_fido2CheckBox->setChecked( false );
 +    }
-+    m_fido2Devices = offered ? Fido2::tokenDevices() : QStringList();
-+    m_fido2Tokens = m_fido2Devices.isEmpty() ? Fido2::Tokens() : Fido2::listTokens();
 +    updateUnlockRows();
 +    // no stateChanged: ChoicePage calls this holding its preview lock
 +    updateState( false );
@@ -1102,8 +744,7 @@ index 39c296bc6..d0ad4ee43 100644
 +bool
 +EncryptWidget::isFido2Checked() const
 +{
-+    return m_fido2Offered && m_fido2Tokens.count == 1 && m_fido2Tokens.usable == 1 && m_filesystem != FileSystem::Zfs
-+        && m_ui->m_fido2CheckBox->isChecked();
++    return m_fido2Offered && m_filesystem != FileSystem::Zfs && m_ui->m_fido2CheckBox->isChecked();
 +}
 +
 +bool
@@ -1115,53 +756,7 @@ index 39c296bc6..d0ad4ee43 100644
 +QString
 +EncryptWidget::fido2Pin() const
 +{
-+    return fido2Requested() && m_fido2Tokens.clientPin ? m_ui->m_fido2PinLineEdit->text() : QString();
-+}
-+
-+void
-+EncryptWidget::onFido2Poll()
-+{
-+    // another key, or one swapped, changes the set; a list that failed is read again
-+    const QStringList devices = Fido2::tokenDevices();
-+    if ( devices == m_fido2Devices && ( devices.isEmpty() || m_fido2Tokens.count > 0 ) )
-+    {
-+        return;
-+    }
-+    m_fido2Devices = devices;
-+    m_fido2Tokens = devices.isEmpty() ? Fido2::Tokens() : Fido2::listTokens();
-+    if ( !( m_fido2Tokens.count == 1 && m_fido2Tokens.usable == 1 ) )
-+    {
-+        const QSignalBlocker blocker( m_ui->m_fido2CheckBox );
-+        m_ui->m_fido2CheckBox->setChecked( false );
-+        m_ui->m_fido2PinLineEdit->clear();
-+        m_ui->m_fido2PinConfirmLineEdit->clear();
-+    }
-+    updateUnlockRows();
-+    // only a change of state: each one makes ChoicePage plan the disk again
-+    const auto before = m_state;
-+    updateState( false );
-+    if ( m_state != before )
-+    {
-+        Q_EMIT stateChanged( m_state );
-+    }
-+}
-+
-+void
-+EncryptWidget::showEvent( QShowEvent* event )
-+{
-+    QWidget::showEvent( event );
-+    updateUnlockRows();
-+}
-+
-+void
-+EncryptWidget::hideEvent( QHideEvent* event )
- {
--    // the row comes with the passphrase fields, the PIN fields with the box
--    const bool row = m_tpm2Offered && m_filesystem != FileSystem::Zfs && !m_ui->m_passphraseLineEdit->isHidden();
--    const bool pin = row && m_ui->m_tpm2CheckBox->isChecked();
--    m_ui->m_tpm2CheckBox->setVisible( row );
-+    QWidget::hideEvent( event );
-+    m_fido2Timer->stop();
++    return fido2Requested() ? m_ui->m_fido2PinLineEdit->text() : QString();
 +}
 +
 +void
@@ -1176,73 +771,15 @@ index 39c296bc6..d0ad4ee43 100644
      m_ui->m_pinConfirmLineEdit->setVisible( pin );
      m_ui->m_pinIconLabel->setVisible( pin );
 -    setFixedHeight( row ? 2 * m_lineHeight + qMax( 0, layout()->spacing() ) : m_lineHeight );
-+
-+    // greyed out, with a hint, until one key that can unlock a disk is plugged in;
-+    // its PIN fields only when it has a PIN
 +    const bool fido2Row = m_fido2Offered && fields;
-+    const bool usable = m_fido2Tokens.count == 1 && m_fido2Tokens.usable == 1;
-+    const bool keyPin = fido2Row && usable && m_fido2Tokens.clientPin && m_ui->m_fido2CheckBox->isChecked();
 +    m_ui->m_fido2CheckBox->setVisible( fido2Row );
-+    m_ui->m_fido2CheckBox->setEnabled( usable );
-+    m_ui->m_fido2HintLabel->setVisible( fido2Row && !usable );
-+    m_ui->m_fido2HintLabel->setText( m_fido2Tokens.count > 1        ? tr( "Plug in only one security key", "@info" )
-+                                         : m_fido2Tokens.count == 1 ? tr( "This key cannot unlock a disk", "@info" )
-+                                                                    : tr( "Plug in your security key", "@info" ) );
-+    m_ui->m_fido2PinLineEdit->setVisible( keyPin );
-+    m_ui->m_fido2PinConfirmLineEdit->setVisible( keyPin );
-+    m_ui->m_fido2PinIconLabel->setVisible( keyPin );
-+    // polled only while the row shows
-+    if ( fido2Row && isVisible() )
-+    {
-+        if ( !m_fido2Timer->isActive() )
-+        {
-+            m_fido2Timer->start();
-+        }
-+    }
-+    else
-+    {
-+        m_fido2Timer->stop();
-+    }
-+
++    m_ui->m_fido2PinLineEdit->setVisible( fido2Row && m_ui->m_fido2CheckBox->isChecked() );
 +    const int rows = 1 + ( tpm2Row ? 1 : 0 ) + ( fido2Row ? 1 : 0 );
 +    setFixedHeight( rows * m_lineHeight + ( rows - 1 ) * qMax( 0, layout()->spacing() ) );
  }
  
  void
-@@ -293,6 +429,32 @@ EncryptWidget::updateState( const bool notify )
-         }
-     }
- 
-+    if ( isFido2Checked() && m_fido2Tokens.clientPin )
-+    {
-+        switch (
-+            Tpm2::checkPin( m_ui->m_fido2PinLineEdit->text(), m_ui->m_fido2PinConfirmLineEdit->text(), QString(), 4 ) )
-+        {
-+        case Tpm2::PinState::Ok:
-+        case Tpm2::PinState::SameAsPassphrase:
-+            applyPixmap( m_ui->m_fido2PinIconLabel, Calamares::StatusOk );
-+            m_ui->m_fido2PinIconLabel->setToolTip( QString() );
-+            break;
-+        case Tpm2::PinState::TooShort:
-+            applyPixmap( m_ui->m_fido2PinIconLabel, Calamares::StatusWarning );
-+            m_ui->m_fido2PinIconLabel->setToolTip(
-+                tr( "Type the PIN the security key already has, at least 4 characters.", "@tooltip" ) );
-+            break;
-+        case Tpm2::PinState::Mismatch:
-+            applyPixmap( m_ui->m_fido2PinIconLabel, Calamares::StatusError );
-+            m_ui->m_fido2PinIconLabel->setToolTip( tr( "Please enter the same PIN in both boxes.", "@tooltip" ) );
-+            break;
-+        case Tpm2::PinState::LineBreak:
-+            applyPixmap( m_ui->m_fido2PinIconLabel, Calamares::StatusError );
-+            m_ui->m_fido2PinIconLabel->setToolTip( tr( "The PIN cannot contain a line break.", "@tooltip" ) );
-+            break;
-+        }
-+    }
-+
-     Encryption newState = state();
- 
-     m_state = newState;
-@@ -329,18 +491,50 @@ EncryptWidget::onCheckBoxStateChanged( Calamares::checkBoxStateType checked )
+@@ -329,18 +376,46 @@ EncryptWidget::onCheckBoxStateChanged( Calamares::checkBoxStateType checked )
      }
      m_ui->m_pinLineEdit->clear();
      m_ui->m_pinConfirmLineEdit->clear();
@@ -1252,7 +789,6 @@ index 39c296bc6..d0ad4ee43 100644
 +        m_ui->m_fido2CheckBox->setChecked( false );
 +    }
 +    m_ui->m_fido2PinLineEdit->clear();
-+    m_ui->m_fido2PinConfirmLineEdit->clear();
 +    updateUnlockRows();
  
      updateState();
@@ -1272,7 +808,6 @@ index 39c296bc6..d0ad4ee43 100644
 +        const QSignalBlocker blocker( m_ui->m_fido2CheckBox );
 +        m_ui->m_fido2CheckBox->setChecked( false );
 +        m_ui->m_fido2PinLineEdit->clear();
-+        m_ui->m_fido2PinConfirmLineEdit->clear();
 +    }
 +    updateUnlockRows();
 +    updateState();
@@ -1282,8 +817,6 @@ index 39c296bc6..d0ad4ee43 100644
 +EncryptWidget::onFido2CheckBoxStateChanged( Calamares::checkBoxStateType checked )
 +{
 +    m_ui->m_fido2PinLineEdit->clear();
-+    m_ui->m_fido2PinConfirmLineEdit->clear();
-+    m_ui->m_fido2PinIconLabel->clear();
 +    if ( checked != Calamares::checkBoxUncheckedValue )
 +    {
 +        const QSignalBlocker blocker( m_ui->m_tpm2CheckBox );
@@ -1296,7 +829,7 @@ index 39c296bc6..d0ad4ee43 100644
      updateState();
  }
  
-@@ -348,7 +542,7 @@ void
+@@ -348,7 +423,7 @@ void
  EncryptWidget::setFilesystem( const FileSystem::Type fs )
  {
      m_filesystem = fs;
@@ -1306,29 +839,14 @@ index 39c296bc6..d0ad4ee43 100644
      {
          updateState( false );
 diff --git a/src/modules/partition/gui/EncryptWidget.h b/src/modules/partition/gui/EncryptWidget.h
-index 8fc06883f..17c26dbf2 100644
+index 8fc06883f..572587219 100644
 --- a/src/modules/partition/gui/EncryptWidget.h
 +++ b/src/modules/partition/gui/EncryptWidget.h
-@@ -15,10 +15,14 @@
- 
- #include "compat/CheckBox.h"
- 
-+#include "core/Fido2.h"
-+
- #include <QWidget>
- 
- #include <kpmcore/fs/filesystem.h>
- 
-+class QTimer;
-+
- namespace Ui
- {
- class EncryptWidget;
-@@ -60,8 +64,19 @@ public:
+@@ -60,6 +60,13 @@ public:
      /// @brief The PIN, when tpm2Requested()
      QString tpm2Pin() const;
  
-+    /// @brief Allows "Unlock with a security key" if @p offered; it is enabled while a key is plugged in
++    /// @brief Allows "Unlock with a security key" if @p offered
 +    void setFido2Offered( bool offered );
 +    /// @brief Was a FIDO2 token asked for?
 +    bool fido2Requested() const;
@@ -1337,42 +855,32 @@ index 8fc06883f..17c26dbf2 100644
 +
      void retranslate();
  
-+protected:
-+    void showEvent( QShowEvent* event ) override;
-+    void hideEvent( QHideEvent* event ) override;
-+
  signals:
-     void stateChanged( Encryption );
- 
-@@ -70,8 +85,11 @@ private:
+@@ -70,8 +77,10 @@ private:
      void onPassphraseEdited();
      void onCheckBoxStateChanged( Calamares::checkBoxStateType checked );
      void onTpm2CheckBoxStateChanged( Calamares::checkBoxStateType checked );
 -    void updateTpm2Row();
 +    void onFido2CheckBoxStateChanged( Calamares::checkBoxStateType checked );
-+    void onFido2Poll();
 +    void updateUnlockRows();
      bool isTpm2Checked() const;
 +    bool isFido2Checked() const;
  
      Ui::EncryptWidget* m_ui;
      Encryption m_state;
-@@ -80,6 +98,10 @@ private:
+@@ -80,6 +89,7 @@ private:
      int m_lineHeight = 0;
      bool m_tpm2Offered = false;
      int m_tpm2PinMinLength = 4;
 +    bool m_fido2Offered = false;
-+    QStringList m_fido2Devices;
-+    Fido2::Tokens m_fido2Tokens;
-+    QTimer* m_fido2Timer = nullptr;
  };
  
  #endif  // ENCRYPTWIDGET_H
 diff --git a/src/modules/partition/gui/EncryptWidget.ui b/src/modules/partition/gui/EncryptWidget.ui
-index 2f6f091a3..32e51a576 100644
+index 2f6f091a3..99a1afe6c 100644
 --- a/src/modules/partition/gui/EncryptWidget.ui
 +++ b/src/modules/partition/gui/EncryptWidget.ui
-@@ -155,6 +155,70 @@ SPDX-License-Identifier: GPL-3.0-or-later
+@@ -155,6 +155,43 @@ SPDX-License-Identifier: GPL-3.0-or-later
     </item>
     </layout>
     </item>
@@ -1381,7 +889,7 @@ index 2f6f091a3..32e51a576 100644
 +   <item>
 +    <widget class="QCheckBox" name="m_fido2CheckBox">
 +     <property name="toolTip">
-+      <string>At boot you touch the security key, and type its PIN if it has one, instead of the passphrase. The passphrase and the recovery key still work, for example without the key, after a wait of about half a minute.</string>
++      <string>Keep the key plugged in: the install asks you to touch it. At boot you touch it, and type its PIN if it has one, instead of the passphrase. The passphrase and the recovery key still work without the key, after a wait of about half a minute.</string>
 +     </property>
 +     <property name="text">
 +      <string>Unlock with a &amp;security key</string>
@@ -1394,34 +902,7 @@ index 2f6f091a3..32e51a576 100644
 +      <enum>QLineEdit::Password</enum>
 +     </property>
 +     <property name="placeholderText">
-+      <string>Key PIN</string>
-+     </property>
-+    </widget>
-+   </item>
-+   <item>
-+    <widget class="QLineEdit" name="m_fido2PinConfirmLineEdit">
-+     <property name="echoMode">
-+      <enum>QLineEdit::Password</enum>
-+     </property>
-+     <property name="placeholderText">
-+      <string>Confirm key PIN</string>
-+     </property>
-+    </widget>
-+   </item>
-+   <item>
-+    <widget class="QLabel" name="m_fido2PinIconLabel">
-+     <property name="text">
-+      <string/>
-+     </property>
-+     <property name="alignment">
-+      <set>Qt::AlignCenter</set>
-+     </property>
-+    </widget>
-+   </item>
-+   <item>
-+    <widget class="QLabel" name="m_fido2HintLabel">
-+     <property name="text">
-+      <string>Plug in your security key</string>
++      <string>Key PIN, if it has one</string>
 +     </property>
 +    </widget>
 +   </item>
@@ -1474,22 +955,20 @@ index da002a35c..99e0d9147 100644
                  {
                      lines.append( tr( "The system partition is <strong>encrypted</strong>", "@info" ) );
 diff --git a/src/modules/partition/partition.conf b/src/modules/partition/partition.conf
-index 9aa9ca9d5..0ab4f0cc9 100644
+index 9aa9ca9d5..2b71b8c34 100644
 --- a/src/modules/partition/partition.conf
 +++ b/src/modules/partition/partition.conf
-@@ -326,6 +326,16 @@ essentialMounts: [ "live-*", "control", "ventoy" ]
+@@ -326,6 +326,14 @@ essentialMounts: [ "live-*", "control", "ventoy" ]
  #tpm2Unlock: false
  # The shortest PIN accepted. Default is 4.
  #tpm2PinMinLength: 4
 +# Offer "Unlock with a security key" beside it, on the same terms, except
 +# that no TPM is needed: a FIDO2 key (a YubiKey, say) enrolled on each LUKS
-+# volume, which the user touches when the install asks, and at boot. It is
-+# greyed out until one key that can unlock a disk (hmac-secret) is plugged
-+# in, and asks for the key's PIN only when the key has one. One or the
-+# other: ticking either clears the other. The target needs libfido2 and
-+# dracut's fido2 module; where systemd-cryptenroll answers on Varlink
-+# (systemd 262 and later) the key is enrolled that way, so a wrong PIN is
-+# tried once. Default is false.
++# volume, which the user keeps plugged in and touches when the install
++# asks, and at boot; a field takes the key's PIN, if it has one. One or the
++# other: ticking either clears the other. The target needs libfido2,
++# dracut's fido2 module, and systemd-cryptenroll on Varlink (systemd 262
++# and later). Default is false.
 +#fido2Unlock: false
  # A variable from global storage which overrides the value of efiBootLoader,
  # when it is set there
@@ -1506,149 +985,3 @@ index 8419f9a9e..5adf48cfc 100644
      efiBootLoaderVar: { type: string }
      efiBootLoader: { type: string }
      essentialMounts: { type: array, items: { type: string } } # List of names under /dev/mapper not to close
-diff --git a/src/modules/partition/tests/CMakeLists.txt b/src/modules/partition/tests/CMakeLists.txt
-index fd741316e..f2511b213 100644
---- a/src/modules/partition/tests/CMakeLists.txt
-+++ b/src/modules/partition/tests/CMakeLists.txt
-@@ -82,6 +82,6 @@ calamares_add_test(
- 
- calamares_add_test(
-     partitiontpm2test
--    SOURCES Tpm2Tests.cpp ${PartitionModule_SOURCE_DIR}/core/Tpm2.cpp
-+    SOURCES Tpm2Tests.cpp ${PartitionModule_SOURCE_DIR}/core/Tpm2.cpp ${PartitionModule_SOURCE_DIR}/core/Fido2.cpp
-     DEFINITIONS ${_partition_defs}
- )
-diff --git a/src/modules/partition/tests/Tpm2Tests.cpp b/src/modules/partition/tests/Tpm2Tests.cpp
-index 3d23e31d2..ff8db20e5 100644
---- a/src/modules/partition/tests/Tpm2Tests.cpp
-+++ b/src/modules/partition/tests/Tpm2Tests.cpp
-@@ -7,12 +7,14 @@
-  *
-  */
- 
-+#include "core/Fido2.h"
- #include "core/Tpm2.h"
- 
- #include "GlobalStorage.h"
- #include "JobQueue.h"
- #include "utils/Logger.h"
- 
-+#include <QTemporaryDir>
- #include <QtTest/QtTest>
- 
- class Tpm2Tests : public QObject
-@@ -33,6 +35,10 @@ private Q_SLOTS:
-     void testPin_data();
-     void testPin();
-     void testPinLineBreak();
-+    void testFidoDescriptor_data();
-+    void testFidoDescriptor();
-+    void testTokenPresent();
-+    void testParseList();
- };
- 
- void
-@@ -158,6 +164,103 @@ Tpm2Tests::testPinLineBreak()
-     QCOMPARE( int( Tpm2::checkPin( ok, ok, QStringLiteral( "se\ncret" ), 4 ) ), int( Tpm2::PinState::LineBreak ) );
- }
- 
-+void
-+Tpm2Tests::testFidoDescriptor_data()
-+{
-+    QTest::addColumn< QByteArray >( "descriptor" );
-+    QTest::addColumn< bool >( "fido" );
-+
-+    // a YubiKey's FIDO interface: Usage Page (FIDO Alliance), two-byte data
-+    QTest::newRow( "fido" ) << QByteArray::fromHex(
-+        "06d0f10901a1010920150026ff007508954081020921150026ff00750895409102c0" )
-+                            << true;
-+    // a keyboard: Usage Page (Generic Desktop) in one byte, then Keyboard/Keypad
-+    QTest::newRow( "keyboard" ) << QByteArray::fromHex(
-+        "05010906a101050719e029e7150025017501950881029501750881010507190029ff150026ff00750895068100c0" )
-+                                << false;
-+    // d0 f1 as another item's data is no usage page
-+    QTest::newRow( "in data" ) << QByteArray::fromHex( "05010906a1011a06d0f1c0" ) << false;
-+    // the usage page after a long item
-+    QTest::newRow( "after long item" ) << QByteArray::fromHex( "fe0200aabb06d0f1" ) << true;
-+    QTest::newRow( "four bytes" ) << QByteArray::fromHex( "07d0f10000" ) << true;
-+    QTest::newRow( "cut short" ) << QByteArray::fromHex( "06d0" ) << false;
-+    QTest::newRow( "empty" ) << QByteArray() << false;
-+}
-+
-+void
-+Tpm2Tests::testFidoDescriptor()
-+{
-+    QFETCH( QByteArray, descriptor );
-+    QFETCH( bool, fido );
-+
-+    QCOMPARE( Fido2::isFidoDescriptor( descriptor ), fido );
-+}
-+
-+void
-+Tpm2Tests::testTokenPresent()
-+{
-+    QTemporaryDir sys;
-+    QVERIFY( sys.isValid() );
-+    QCOMPARE( Fido2::isTokenPresent( sys.path() ), false );
-+
-+    const auto add = [ & ]( const QString& name, const QByteArray& descriptor )
-+    {
-+        QDir().mkpath( sys.path() + QStringLiteral( "/class/hidraw/" ) + name + QStringLiteral( "/device" ) );
-+        QFile f( sys.path() + QStringLiteral( "/class/hidraw/" ) + name
-+                 + QStringLiteral( "/device/report_descriptor" ) );
-+        QVERIFY( f.open( QIODevice::WriteOnly ) );
-+        f.write( descriptor );
-+    };
-+    add( QStringLiteral( "hidraw0" ), QByteArray::fromHex( "05010906a101c0" ) );
-+    QCOMPARE( Fido2::isTokenPresent( sys.path() ), false );
-+    add( QStringLiteral( "hidraw1" ), QByteArray::fromHex( "06d0f10901a101c0" ) );
-+    QCOMPARE( Fido2::isTokenPresent( sys.path() ), true );
-+    add( QStringLiteral( "hidraw3" ), QByteArray::fromHex( "06d0f10901a101c0" ) );
-+    QCOMPARE( Fido2::tokenDevices( sys.path() ), QStringList( { "hidraw1", "hidraw3" } ) );
-+}
-+
-+void
-+Tpm2Tests::testParseList()
-+{
-+    // systemd-cryptenroll --fido2-device=list in the C locale
-+    const QString header
-+        = QStringLiteral( "PATH         MANUFACTURER PRODUCT               COMPATIBLE RK CLIENTPIN UP UV ALWAYSUV\n" );
-+    const QString legend = QStringLiteral( "\nLegend: RK        -> Resident key\n        CLIENTPIN -> PIN request\n" );
-+
-+    auto t = Fido2::parseList( QStringLiteral( "No FIDO2 devices found.\n" ) );
-+    QCOMPARE( t.count, 0 );
-+    QCOMPARE( t.usable, 0 );
-+
-+    t = Fido2::parseList( header
-+                          + QStringLiteral( "/dev/hidraw5 Yubico       YubiKey OTP+FIDO+CCID +          + - "
-+                                            "         +  -  -\n" )
-+                          + legend );
-+    QCOMPARE( t.count, 1 );
-+    QCOMPARE( t.usable, 1 );
-+    QCOMPARE( t.clientPin, false );
-+
-+    // a product name with spaces, and a PIN set
-+    t = Fido2::parseList( header + QStringLiteral( "/dev/hidraw5 Yubico       Security Key by Yubico + + + + - -\n" )
-+                          + legend );
-+    QCOMPARE( t.count, 1 );
-+    QCOMPARE( t.usable, 1 );
-+    QCOMPARE( t.clientPin, true );
-+
-+    // a U2F-only key, and two keys
-+    t = Fido2::parseList( header + QStringLiteral( "/dev/hidraw2 Old U2F - - - + - -\n" ) );
-+    QCOMPARE( t.count, 1 );
-+    QCOMPARE( t.usable, 0 );
-+    t = Fido2::parseList( header + QStringLiteral( "/dev/hidraw2 A B + - + + - -\n/dev/hidraw5 C D + - - + - -\n" ) );
-+    QCOMPARE( t.count, 2 );
-+    QCOMPARE( t.usable, 2 );
-+    QCOMPARE( t.clientPin, true );
-+
-+    // the UTF-8 marks
-+    t = Fido2::parseList( header + QStringLiteral( "/dev/hidraw5 Yubico YubiKey ✓ ✓ ✓ ✓ ✗ ✗\n" ) );
-+    QCOMPARE( t.usable, 1 );
-+    QCOMPARE( t.clientPin, true );
-+}
-+
- QTEST_GUILESS_MAIN( Tpm2Tests )
- 
- #include "utils/moc-warnings.h"
