@@ -4,18 +4,21 @@ Description: Only clear what is stacked on the device being cleared
  disk unmounted and closed LUKS and LVM volumes on another disk. It now
  walks sysfs from the device, or from a volume group's logical volumes,
  through partitions and holders, and only unmounts, closes or
- deactivates what it finds there. Volume groups are matched by their
- physical volumes' devices instead of a substring of the device name.
+ deactivates what it finds there. What a mapper exception sits on (an
+ essential logical volume's physical volume, LUKS mapping and
+ partition) is kept, and a volume group it needs is not disabled.
+ Volume groups are matched by their physical volumes' devices instead
+ of a substring of the device name.
  .
 Author: Kel Modderman <kelvmod@gmail.com>
 Forwarded: not-yet
 Last-Update: 2026-12-05
 ---
 diff --git a/src/modules/partition/jobs/ClearMountsJob.cpp b/src/modules/partition/jobs/ClearMountsJob.cpp
-index b4ebfebf4..0dbb2c82b 100644
+index b4ebfebf4..0fd7b206f 100644
 --- a/src/modules/partition/jobs/ClearMountsJob.cpp
 +++ b/src/modules/partition/jobs/ClearMountsJob.cpp
-@@ -191,8 +191,83 @@ getLVMVolumes()
+@@ -191,8 +191,127 @@ getLVMVolumes()
      }
      return QStringList();
  }
@@ -78,6 +81,49 @@ index b4ebfebf4..0dbb2c82b 100644
 +    return stacked;
 +}
 +
++/** @brief Kernel names of the devices the mapper exceptions need
++ *
++ * Each /dev/mapper entry that is special or matches @p mapperExceptions
++ * (an essential logical volume, for one), and recursively what sysfs
++ * lists as its slaves: the physical volume, the LUKS mapping and the
++ * partition under it. Freeing any of these would take the exception
++ * with it.
++ *
++ * @p sysRoot and @p devRoot are for testing.
++ */
++STATICTEST QSet< QString >
++getNeededDevices( const QStringList& mapperExceptions,
++                  const QString& sysRoot = QStringLiteral( "/sys" ),
++                  const QString& devRoot = QStringLiteral( "/dev" ) )
++{
++    const QString classBlock = sysRoot + QStringLiteral( "/class/block/" );
++    QStringList todo;
++    const QDir mapperDir( devRoot + QStringLiteral( "/mapper" ) );
++    for ( const QFileInfo& fi : mapperDir.entryInfoList( QDir::Files | QDir::System | QDir::NoDotAndDotDot ) )
++    {
++        const QString n = QFileInfo( fi.canonicalFilePath() ).fileName();
++        if ( ( isSpecial( fi.fileName() ) || matchesExceptions( mapperExceptions, fi.fileName() ) )
++             && QFileInfo::exists( classBlock + n ) )
++        {
++            todo << n;
++        }
++    }
++
++    QSet< QString > needed;
++    while ( !todo.isEmpty() )
++    {
++        const QString n = todo.takeFirst();
++        if ( n.isEmpty() || needed.contains( n ) )
++        {
++            continue;
++        }
++        needed.insert( n );
++        todo << QDir( classBlock + n + QStringLiteral( "/slaves" ) )
++                    .entryList( QDir::Dirs | QDir::Files | QDir::System | QDir::NoDotAndDotDot );
++    }
++    return needed;
++}
++
 +///@brief The @p paths whose block device is one of @p stacked
  STATICTEST QStringList
 -getPVGroups( const QString& deviceName )
@@ -95,21 +141,41 @@ index b4ebfebf4..0dbb2c82b 100644
 +    return kept;
 +}
 +
++///@brief Volume groups with a physical volume in @p stacked, and none in @p needed
 +STATICTEST QStringList
-+getPVGroups( const QSet< QString >& stacked )
++getPVGroups( const QSet< QString >& stacked, const QSet< QString >& needed )
  {
      QProcess process;
      // Then we go looking for volume groups that use this device for physical volumes
-@@ -210,7 +285,7 @@ getPVGroups( const QString& deviceName )
+@@ -204,19 +323,23 @@ getPVGroups( const QString& deviceName )
+         if ( !pvdisplayOutput.simplified().isEmpty() )  //means there is at least one LVM PV
+         {
+             QSet< QString > vgSet;
++            QSet< QString > keep;
+ 
+             const QStringList pvdisplayLines = pvdisplayOutput.split( '\n' );
+             for ( const QString& pvdisplayLine : pvdisplayLines )
              {
                  QString pvPath = pvdisplayLine.simplified().split( ' ' ).value( 0 );
                  QString vgName = pvdisplayLine.simplified().split( ' ' ).value( 1 );
 -                if ( !pvPath.contains( deviceName ) )
-+                if ( onlyStacked( { pvPath }, stacked ).isEmpty() )
++                if ( !onlyStacked( { pvPath }, needed ).isEmpty() )
                  {
-                     continue;
+-                    continue;
++                    keep.insert( vgName );
++                }
++                else if ( !onlyStacked( { pvPath }, stacked ).isEmpty() )
++                {
++                    vgSet.insert( vgName );
                  }
-@@ -400,11 +475,15 @@ ClearMountsJob::exec()
+-
+-                vgSet.insert( vgName );
+             }
++            vgSet.subtract( keep );
+             return QStringList { vgSet.cbegin(), vgSet.cend() };
+         }
+     }
+@@ -400,11 +523,18 @@ ClearMountsJob::exec()
      Calamares::Partition::Syncer s;
      QList< MessageAndPath > goodNews;
  
@@ -117,12 +183,15 @@ index b4ebfebf4..0dbb2c82b 100644
 -    apply( getLVMVolumes(), tryUmount, goodNews );
 -    apply( getPVGroups( deviceName ), tryVGDisable, goodNews );
 +    // Before anything is closed: closing a device takes it out of sysfs
-+    const QSet< QString > stacked = getStackedDevices( m_deviceNode );
-+    cDebug() << "Devices stacked on" << m_deviceNode << stacked;
++    const QSet< QString > all = getStackedDevices( m_deviceNode );
++    const QSet< QString > needed = getNeededDevices( m_mapperExceptions );
++    const QSet< QString > stacked = all - needed;
++    cDebug() << "Devices stacked on" << m_deviceNode << all << "needed" << needed;
 +
 +    apply( onlyStacked( getCryptoDevices( m_mapperExceptions ), stacked ), tryCryptoClose, goodNews );
-+    apply( onlyStacked( getLVMVolumes(), stacked ), tryUmount, goodNews );
-+    apply( getPVGroups( stacked ), tryVGDisable, goodNews );
++    // Unmounting takes nothing away from what is needed
++    apply( onlyStacked( getLVMVolumes(), all ), tryUmount, goodNews );
++    apply( getPVGroups( stacked, needed ), tryVGDisable, goodNews );
  
 -    apply( getCryptoDevices( m_mapperExceptions ), tryCryptoClose, goodNews );
 +    apply( onlyStacked( getCryptoDevices( m_mapperExceptions ), stacked ), tryCryptoClose, goodNews );
@@ -130,10 +199,10 @@ index b4ebfebf4..0dbb2c82b 100644
      apply( getSwapsForDevice( m_deviceNode ), tryClearSwap, goodNews );
  
 diff --git a/src/modules/partition/jobs/ClearMountsJob.h b/src/modules/partition/jobs/ClearMountsJob.h
-index 44fc81590..887ae9479 100644
+index 44fc81590..c7be83638 100644
 --- a/src/modules/partition/jobs/ClearMountsJob.h
 +++ b/src/modules/partition/jobs/ClearMountsJob.h
-@@ -22,10 +22,11 @@ class Device;
+@@ -22,12 +22,15 @@ class Device;
   * - swap on the device is disabled and cleared
   * - physical volumes for LVM on the device are disabled
   *
@@ -146,10 +215,15 @@ index 44fc81590..887ae9479 100644
 + * Devices on other disks are left alone.
 + * Exceptions to the /dev/mapper entries may be configured through
   * the setMapperExceptions() method. Pass in names of mapper
-  * files that should not be closed (e.g. "myvg-mylv").
+- * files that should not be closed (e.g. "myvg-mylv").
++ * files that should not be closed (e.g. "myvg-mylv"). What an
++ * exception sits on (its physical volume, LUKS mapping and partition)
++ * is kept as well, and a volume group it needs is not disabled.
   *
+  * (*) Some exceptions always exist: /dev/mapper/control is never
+  *     closed. /dev/mapper/live-* is never closed. /dev/mapper/ventoy
 diff --git a/src/modules/partition/tests/ClearMountsJobTests.cpp b/src/modules/partition/tests/ClearMountsJobTests.cpp
-index 17565e756..c7b14daa8 100644
+index 17565e756..fbed6621b 100644
 --- a/src/modules/partition/tests/ClearMountsJobTests.cpp
 +++ b/src/modules/partition/tests/ClearMountsJobTests.cpp
 @@ -11,6 +11,7 @@
@@ -160,16 +234,17 @@ index 17565e756..c7b14daa8 100644
  #include <QtTest/QtTest>
  
  QTEST_GUILESS_MAIN( ClearMountsJobTests )
-@@ -18,6 +19,8 @@ QTEST_GUILESS_MAIN( ClearMountsJobTests )
+@@ -18,6 +19,9 @@ QTEST_GUILESS_MAIN( ClearMountsJobTests )
  
  /* Not exactly public API */
  QStringList getPartitionsForDevice( const QString& deviceName );
 +QSet< QString > getStackedDevices( const QString& deviceNode, const QString& sysRoot, const QString& devRoot );
++QSet< QString > getNeededDevices( const QStringList& mapperExceptions, const QString& sysRoot, const QString& devRoot );
 +QStringList onlyStacked( const QStringList& paths, const QSet< QString >& stacked );
  
  /* At one point, the partitions-list was read from /proc/partitions by
   * running awk and grep, as below. Check that the current implementation
-@@ -66,3 +69,78 @@ ClearMountsJobTests::testFindPartitions()
+@@ -66,3 +70,92 @@ ClearMountsJobTests::testFindPartitions()
  
      QCOMPARE( partitions, other_part );
  }
@@ -220,6 +295,8 @@ index 17565e756..c7b14daa8 100644
 +    for ( const auto& h : holders )
 +    {
 +        QVERIFY( QFile::link( QString( "../../" ) + h[ 1 ], block + h[ 0 ] + "/holders/" + h[ 1 ] ) );
++        QVERIFY( QDir().mkpath( block + h[ 1 ] + "/slaves" ) );
++        QVERIFY( QFile::link( QString( "../../" ) + h[ 0 ], block + h[ 1 ] + "/slaves/" + h[ 0 ] ) );
 +    }
 +    QVERIFY( QDir().mkpath( dev + "/vg0" ) );
 +    QVERIFY( QDir().mkpath( mapper ) );
@@ -233,6 +310,11 @@ index 17565e756..c7b14daa8 100644
 +    QVERIFY( QFile::link( "../dm-0", mapper + "crypt0" ) );
 +    QVERIFY( QFile::link( "../dm-1", mapper + "vg0-lv1" ) );
 +    QVERIFY( QFile::link( "../dm-4", mapper + "other" ) );
++    {
++        // Special, but no block device: never needed
++        QFile control( mapper + "control" );
++        QVERIFY( control.open( QFile::WriteOnly ) );
++    }
 +
 +    const QSet< QString > onVda = getStackedDevices( "/dev/vda", sys, dev );
 +    QCOMPARE(
@@ -247,6 +329,13 @@ index 17565e756..c7b14daa8 100644
 +    QCOMPARE( onlyStacked( { mapper + "crypt0", mapper + "vg0-lv1", mapper + "other", mapper + "missing", QString() },
 +                           onVda ),
 +              ( QStringList { mapper + "crypt0", mapper + "vg0-lv1" } ) );
++
++    // An essential vg0-lv1 needs its physical volume (dm-0) and vda1 under it
++    const QSet< QString > needed = getNeededDevices( { "vg0-lv1" }, sys, dev );
++    QCOMPARE( needed, ( QSet< QString > { "dm-1", "dm-0", "vda1" } ) );
++    QCOMPARE( getNeededDevices( { "crypt*" }, sys, dev ), ( QSet< QString > { "dm-0", "vda1" } ) );
++    QCOMPARE( getNeededDevices( { }, sys, dev ), QSet< QString >() );
++    QCOMPARE( onVda - needed, ( QSet< QString > { "vda", "vda2", "dm-2", "dm-3", "md127", "md127p1", "dm-6" } ) );
 +}
 diff --git a/src/modules/partition/tests/ClearMountsJobTests.h b/src/modules/partition/tests/ClearMountsJobTests.h
 index 4b13fdc3d..32610aa36 100644
