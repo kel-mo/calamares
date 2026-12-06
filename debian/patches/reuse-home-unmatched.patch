@@ -1,0 +1,26 @@
+Description: Offer to reuse /home only when it is a partition of the disk
+ Replace offered "Reuse … as home partition" for any /home in the old
+ system's fstab, but reused it only when that path is a partition of
+ the selected disk. A /home on LUKS, which fstab names by its
+ /dev/mapper node, got the box, and a ticked box was silently ignored.
+ Clear the path when no partition matches, so the box is not shown.
+Author: Kel Modderman <kelvmod@gmail.com>
+Forwarded: not-yet
+Last-Update: 2026-12-06
+---
+diff --git a/src/modules/partition/gui/ChoicePage.cpp b/src/modules/partition/gui/ChoicePage.cpp
+index 382c1a7a2..b9d6892d3 100644
+--- a/src/modules/partition/gui/ChoicePage.cpp
++++ b/src/modules/partition/gui/ChoicePage.cpp
+@@ -898,6 +898,11 @@ ChoicePage::doReplaceSelectedPartition( const QModelIndex& current )
+                                                                 m_config->luksFileSystemType(),
+                                                                 m_encryptWidget->passphrase() } );
+                         Partition* homePartition = findPartitionByPath( { selectedDevice() }, *homePartitionPath );
++                        if ( !homePartition )
++                        {
++                            // no partition of this disk, such as a /home on LUKS named by its /dev/mapper node
++                            homePartitionPath->clear();
++                        }
+ 
+                         if ( homePartition && doReuseHomePartition )
+                         {

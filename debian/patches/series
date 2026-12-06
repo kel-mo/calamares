@@ -12,3 +12,4 @@ umount-stacked-mounts.patch
 clearmounts-stacked-only.patch
 essential-lvs.patch
 fstab-crypttab-in-use.patch
+reuse-home-unmatched.patch

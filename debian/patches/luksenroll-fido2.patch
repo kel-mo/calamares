@@ -10,7 +10,7 @@ Description: Unlock with a security key (FIDO2) as with the TPM and a PIN
  .
 Author: Kel Modderman <kelvmod@gmail.com>
 Forwarded: not-yet
-Last-Update: 2026-12-05
+Last-Update: 2026-12-06
 ---
 diff --git a/src/modules/fstab/main.py b/src/modules/fstab/main.py
 index 3d5e04fe5..fbfaa1035 100755
@@ -29,7 +29,7 @@ index 3d5e04fe5..fbfaa1035 100755
  
          return dict(
 diff --git a/src/modules/luksenroll/LuksEnrollJob.cpp b/src/modules/luksenroll/LuksEnrollJob.cpp
-index c19935c1f..1019e7dad 100644
+index c19935c1f..a0bd284cd 100644
 --- a/src/modules/luksenroll/LuksEnrollJob.cpp
 +++ b/src/modules/luksenroll/LuksEnrollJob.cpp
 @@ -11,6 +11,7 @@
@@ -181,7 +181,7 @@ index c19935c1f..1019e7dad 100644
  QString
  LuksEnrollJob::enrol( const QString& device,
                        const QString& passphrase,
-@@ -144,16 +232,44 @@ LuksEnrollJob::enrol( const QString& device,
+@@ -144,16 +232,48 @@ LuksEnrollJob::enrol( const QString& device,
          return QStringLiteral( "systemd-cryptenroll exited %1: %2" ).arg( r.getExitCode() ).arg( r.getOutput() );
      }
  
@@ -227,14 +227,18 @@ index c19935c1f..1019e7dad 100644
 +    const auto r = enrolment.run();
 +    if ( r.getExitCode() != 0 )
 +    {
-+        return QStringLiteral( "varlinkctl exited %1: %2" ).arg( r.getExitCode() ).arg( r.getOutput() );
++        // --more prints the error's parameters as a JSON-SEQ record
++        static const QRegularExpression record( QStringLiteral( "^\\x{1e}.*\\n?" ), QRegularExpression::MultilineOption );
++        return QStringLiteral( "varlinkctl exited %1: %2" )
++            .arg( r.getExitCode() )
++            .arg( r.getOutput().remove( record ).trimmed() );
 +    }
 +
 +    return checkToken( device, QStringLiteral( "systemd-fido2" ) );
  }
  
  QString
-@@ -213,18 +329,49 @@ LuksEnrollJob::exec()
+@@ -213,18 +333,49 @@ LuksEnrollJob::exec()
      // nothing after this job needs the PIN
      gs->remove( QStringLiteral( "luksUnlockPin" ) );
  
@@ -287,7 +291,7 @@ index c19935c1f..1019e7dad 100644
          return Calamares::JobResult::ok();
      }
  
-@@ -232,14 +379,10 @@ LuksEnrollJob::exec()
+@@ -232,14 +383,10 @@ LuksEnrollJob::exec()
      if ( QFile::exists( root + QStringLiteral( "/crypto_keyfile.bin" ) ) )
      {
          cWarning() << "There is a key file in the target, so the bootloader unlocks LUKS itself.";
@@ -304,7 +308,7 @@ index c19935c1f..1019e7dad 100644
      {
          Calamares::Utils::Runner help( { QStringLiteral( "systemd-cryptenroll" ), QStringLiteral( "--help" ) } );
          help.setLocation( targetLocation() ).setTimeout( std::chrono::seconds( 10 ) );
-@@ -253,22 +396,58 @@ LuksEnrollJob::exec()
+@@ -253,22 +400,62 @@ LuksEnrollJob::exec()
              pinMemory = QStringLiteral( "1G" );
          }
      }
@@ -363,6 +367,10 @@ index c19935c1f..1019e7dad 100644
 +                      "without the security key option.",
 +                      "@info" )
 +                      .arg( device )
++                : fido2 && isKeyMissing( why )
++                ? tr( "No security key was found. Plug it in and install again, or install without the security "
++                      "key option.",
++                      "@info" )
 +                : m.none.arg( device ) + ' ' + m.again;
 +            return Calamares::JobResult::error( m.failed, detail + '\n' + why );
          }
@@ -373,7 +381,7 @@ index c19935c1f..1019e7dad 100644
      if ( !m_recoveryKey )
      {
          return Calamares::JobResult::ok();
-@@ -294,11 +473,9 @@ LuksEnrollJob::exec()
+@@ -294,11 +481,9 @@ LuksEnrollJob::exec()
          if ( !why.isEmpty() )
          {
              cWarning() << "Recovery key for" << device << "failed:" << why;
