@@ -5,12 +5,13 @@ Description: Enrol a recovery key beside the TPM2 token, and show it once
  read through the Runner's output signal, so it never reaches the log,
  and is blanked out of any failure text. It goes to global storage,
  obscured, for the finished page, which shows it on success below the
- main text, in a fixed font that can be selected, and takes it out of
- global storage.
+ main text, in a field of bold fixed font that can be selected, with the
+ text above wrapped to the field's width, and takes it out of global
+ storage.
  .
 Author: Kel Modderman <kelvmod@gmail.com>
 Forwarded: not-yet
-Last-Update: 2026-12-05
+Last-Update: 2026-12-08
 ---
 diff --git a/src/modules/finished/Config.cpp b/src/modules/finished/Config.cpp
 index f54b20091..6a5159da3 100644
@@ -90,7 +91,7 @@ index 1349b7445..98549ed04 100644
  
  const NamedEnumTable< Config::RestartMode >& restartModes();
 diff --git a/src/modules/finished/FinishedPage.cpp b/src/modules/finished/FinishedPage.cpp
-index a31595f91..c34ee981f 100644
+index a31595f91..219722e65 100644
 --- a/src/modules/finished/FinishedPage.cpp
 +++ b/src/modules/finished/FinishedPage.cpp
 @@ -20,6 +20,7 @@
@@ -101,7 +102,7 @@ index a31595f91..c34ee981f 100644
  
  
  FinishedPage::FinishedPage( Config* config, QWidget* parent )
-@@ -31,6 +32,13 @@ FinishedPage::FinishedPage( Config* config, QWidget* parent )
+@@ -31,6 +32,24 @@ FinishedPage::FinishedPage( Config* config, QWidget* parent )
      ui->mainText->setAlignment( Qt::AlignCenter );
      ui->mainText->setWordWrap( true );
      ui->mainText->setOpenExternalLinks( true );
@@ -111,11 +112,22 @@ index a31595f91..c34ee981f 100644
 +    ui->recoveryKey->setWordWrap( true );
 +    ui->recoveryKey->setTextFormat( Qt::PlainText );
 +    ui->recoveryKey->setTextInteractionFlags( Qt::TextSelectableByMouse | Qt::TextSelectableByKeyboard );
-+    ui->recoveryKey->setFont( QFontDatabase::systemFont( QFontDatabase::FixedFont ) );
++    QFont keyFont = QFontDatabase::systemFont( QFontDatabase::FixedFont );
++    if ( keyFont.pointSizeF() > 0 )
++    {
++        keyFont.setPointSizeF( keyFont.pointSizeF() * 1.2 );
++    }
++    keyFont.setBold( true );
++    ui->recoveryKey->setFont( keyFont );
++    ui->recoveryKey->setFrameShape( QFrame::StyledPanel );
++    ui->recoveryKey->setBackgroundRole( QPalette::Base );
++    ui->recoveryKey->setAutoFillBackground( true );
++    ui->recoveryKey->setMargin( fontMetrics().height() / 2 );
++    ui->recoveryBoxLayout->setContentsMargins( 0, fontMetrics().height(), 0, 0 );
  
      connect( config,
               &Config::restartModeChanged,
-@@ -42,6 +50,13 @@ FinishedPage::FinishedPage( Config* config, QWidget* parent )
+@@ -42,6 +61,18 @@ FinishedPage::FinishedPage( Config* config, QWidget* parent )
                   ui->restartCheckBox->setEnabled( mode != Mode::Always );
               } );
      connect( config, &Config::restartNowWantedChanged, ui->restartCheckBox, &QCheckBox::setChecked );
@@ -124,22 +136,26 @@ index a31595f91..c34ee981f 100644
 +             [ this ]( const QString& key )
 +             {
 +                 m_recoveryKey = key;
++                 // the text above the key wraps at the key's width
++                 const QFontMetrics keyMetrics( ui->recoveryKey->font() );
++                 ui->recoveryBox->setMaximumWidth(
++                     keyMetrics.horizontalAdvance( key ) + keyMetrics.averageCharWidth()
++                     + 2 * ( ui->recoveryKey->margin() + ui->recoveryKey->frameWidth() ) );
 +                 retranslate();
 +             } );
      connect( ui->restartCheckBox,
               Calamares::checkBoxStateChangedSignal,
               [ config ]( Calamares::checkBoxStateType state )
-@@ -70,6 +85,9 @@ FinishedPage::retranslate()
+@@ -70,6 +101,8 @@ FinishedPage::retranslate()
      const auto* branding = Calamares::Branding::instance();
  
      ui->retranslateUi( this );
 +    const bool showKey = !m_failure.has_value() && !m_recoveryKey.isEmpty();
-+    ui->recoveryText->setVisible( showKey );
-+    ui->recoveryKey->setVisible( showKey );
++    ui->recoveryBox->setVisible( showKey );
      if ( !m_failure.has_value() )
      {
          if ( Calamares::Settings::instance()->isSetupMode() )
-@@ -101,6 +119,12 @@ FinishedPage::retranslate()
+@@ -101,6 +134,12 @@ FinishedPage::retranslate()
                                                   "or close the installer.</p></body></html>",
                                                   "@tooltip" ) );
          }
@@ -165,26 +181,68 @@ index 7661afa75..27df01de0 100644
  
  #endif  // FINISHEDPAGE_H
 diff --git a/src/modules/finished/FinishedPage.ui b/src/modules/finished/FinishedPage.ui
-index f4d36bf2a..1e7b75c0d 100644
+index f4d36bf2a..7bf8adef0 100644
 --- a/src/modules/finished/FinishedPage.ui
 +++ b/src/modules/finished/FinishedPage.ui
-@@ -60,6 +60,20 @@ SPDX-License-Identifier: GPL-3.0-or-later
+@@ -60,6 +60,62 @@ SPDX-License-Identifier: GPL-3.0-or-later
       </property>
      </widget>
     </item>
 +   <item>
-+    <widget class="QLabel" name="recoveryText">
-+     <property name="text">
-+      <string notr="true">&lt;Recovery key text&gt;</string>
-+     </property>
-+    </widget>
-+   </item>
-+   <item>
-+    <widget class="QLabel" name="recoveryKey">
-+     <property name="text">
-+      <string notr="true">&lt;Recovery key&gt;</string>
-+     </property>
-+    </widget>
++    <layout class="QHBoxLayout" name="recoveryLayout">
++     <item>
++      <spacer name="recoverySpacerLeft">
++       <property name="orientation">
++        <enum>Qt::Horizontal</enum>
++       </property>
++       <property name="sizeHint" stdset="0">
++        <size>
++         <width>0</width>
++         <height>0</height>
++        </size>
++       </property>
++      </spacer>
++     </item>
++     <item>
++      <widget class="QWidget" name="recoveryBox">
++       <property name="sizePolicy">
++        <sizepolicy hsizetype="Expanding" vsizetype="Preferred">
++         <horstretch>1</horstretch>
++         <verstretch>0</verstretch>
++        </sizepolicy>
++       </property>
++       <layout class="QVBoxLayout" name="recoveryBoxLayout">
++        <item>
++         <widget class="QLabel" name="recoveryText">
++          <property name="text">
++           <string notr="true">&lt;Recovery key text&gt;</string>
++          </property>
++         </widget>
++        </item>
++        <item>
++         <widget class="QLabel" name="recoveryKey">
++          <property name="text">
++           <string notr="true">&lt;Recovery key&gt;</string>
++          </property>
++         </widget>
++        </item>
++       </layout>
++      </widget>
++     </item>
++     <item>
++      <spacer name="recoverySpacerRight">
++       <property name="orientation">
++        <enum>Qt::Horizontal</enum>
++       </property>
++       <property name="sizeHint" stdset="0">
++        <size>
++         <width>0</width>
++         <height>0</height>
++        </size>
++       </property>
++      </spacer>
++     </item>
++    </layout>
 +   </item>
     <item>
      <spacer name="verticalSpacer_2">

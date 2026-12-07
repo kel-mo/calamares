@@ -6,12 +6,55 @@ Description: Unlock with a security key (FIDO2) as with the TPM and a PIN
  the PIN once; the install asks for a touch, and asks again for a missed
  one, three times in all. Swap is enrolled without user presence, so a
  boot needs one touch and the PIN once. fstab puts fido2-device=auto in
- crypttab.
+ crypttab. The finished page says the recovery key unlocks the disk
+ when the security key is lost or broken.
  .
 Author: Kel Modderman <kelvmod@gmail.com>
 Forwarded: not-yet
-Last-Update: 2026-12-06
+Last-Update: 2026-12-08
 ---
+diff --git a/src/modules/finished/FinishedPage.cpp b/src/modules/finished/FinishedPage.cpp
+index 219722e65..742f362ae 100644
+--- a/src/modules/finished/FinishedPage.cpp
++++ b/src/modules/finished/FinishedPage.cpp
+@@ -15,6 +15,8 @@
+ #include "ui_FinishedPage.h"
+ 
+ #include "Branding.h"
++#include "GlobalStorage.h"
++#include "JobQueue.h"
+ #include "Settings.h"
+ #include "compat/CheckBox.h"
+ #include "utils/Retranslator.h"
+@@ -134,11 +136,23 @@ FinishedPage::retranslate()
+                                                  "or close the installer.</p></body></html>",
+                                                  "@tooltip" ) );
+         }
+-        ui->recoveryText->setText( tr( "<h2>Recovery key</h2>"
+-                                       "Write this key down and keep it safe. It unlocks the encrypted "
+-                                       "disk when the TPM cannot, for example after a firmware update "
+-                                       "or on another computer. It will not be shown again.",
+-                                       "@info" ) );
++        const auto* gs = Calamares::JobQueue::instanceGlobalStorage();
++        if ( gs && gs->value( QStringLiteral( "luksUnlock" ) ).toString() == QStringLiteral( "fido2" ) )
++        {
++            ui->recoveryText->setText( tr( "<h2>Recovery key</h2>"
++                                           "Write this key down and keep it safe. It unlocks the encrypted "
++                                           "disk when the security key is lost or broken. It will not be "
++                                           "shown again.",
++                                           "@info" ) );
++        }
++        else
++        {
++            ui->recoveryText->setText( tr( "<h2>Recovery key</h2>"
++                                           "Write this key down and keep it safe. It unlocks the encrypted "
++                                           "disk when the TPM cannot, for example after a firmware update "
++                                           "or on another computer. It will not be shown again.",
++                                           "@info" ) );
++        }
+         ui->recoveryKey->setText( m_recoveryKey );
+     }
+     else
 diff --git a/src/modules/fstab/main.py b/src/modules/fstab/main.py
 index 3d5e04fe5..fbfaa1035 100755
 --- a/src/modules/fstab/main.py

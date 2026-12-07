@@ -44,6 +44,10 @@ calamares (3.4.3-1.11) UNRELEASED; urgency=medium
     without a stray line from varlinkctl.
   * Replace no longer offers to reuse a /home that is not a partition of
     the disk, such as one on LUKS; that offer was ignored.
+  * The recovery key on the last page sits in its own field in a larger
+    bold font, with the text above it wrapped to the same width.
+  * With a security key, the text above the recovery key no longer
+    mentions the TPM.
 
  -- Kel Modderman <kelvmod@gmail.com>  Fri, 04 Dec 2026 04:54:43 +1000
 
