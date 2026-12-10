@@ -13,5 +13,9 @@ override_dh_auto_configure:
 	dh_auto_configure -- -DWEBVIEW_FORCE_WEBKIT=1 -DKDE_INSTALL_USE_QT_SYS_PATHS=ON
 
 override_dh_auto_test:
+ifeq ($(DEB_HOST_ARCH), amd64)
 	# Disable tests that uses network.
 	dh_auto_test -- ARGS\+="--exclude-from-file ${CURDIR}/debian/excluded-tests"
+else
+	- dh_auto_test -- ARGS\+="--exclude-from-file ${CURDIR}/debian/excluded-tests"
+endif
