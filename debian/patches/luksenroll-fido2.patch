@@ -4,14 +4,15 @@ Description: Unlock with a security key (FIDO2) as with the TPM and a PIN
  other, and a field takes the key's PIN if it has one. Each LUKS volume
  gets a FIDO2 token through systemd-cryptenroll on Varlink, which tries
  the PIN once; the install asks for a touch, and asks again for a missed
- one, three times in all. Swap is enrolled without user presence, so a
- boot needs one touch and the PIN once. fstab puts fido2-device=auto in
- crypttab. The finished page says the recovery key unlocks the disk
- when the security key is lost or broken.
+ one (a late touch some keys deny counts as one), three times in all.
+ Swap is enrolled without user presence, so a boot needs one touch and
+ the PIN once. fstab puts fido2-device=auto in crypttab. The finished
+ page says the recovery key unlocks the disk when the security key is
+ lost or broken.
  .
 Author: Kel Modderman <kelvmod@gmail.com>
 Forwarded: not-yet
-Last-Update: 2026-12-08
+Last-Update: 2026-12-13
 ---
 diff --git a/src/modules/finished/FinishedPage.cpp b/src/modules/finished/FinishedPage.cpp
 index 219722e65..742f362ae 100644
@@ -72,7 +73,7 @@ index 3d5e04fe5..fbfaa1035 100755
  
          return dict(
 diff --git a/src/modules/luksenroll/LuksEnrollJob.cpp b/src/modules/luksenroll/LuksEnrollJob.cpp
-index c19935c1f..a0bd284cd 100644
+index c19935c1f..aa4632b06 100644
 --- a/src/modules/luksenroll/LuksEnrollJob.cpp
 +++ b/src/modules/luksenroll/LuksEnrollJob.cpp
 @@ -11,6 +11,7 @@
@@ -130,7 +131,7 @@ index c19935c1f..a0bd284cd 100644
  }
  
  /// @brief The systemd-cryptenroll command for @p device
-@@ -50,6 +79,52 @@ enrolCommand( const QString& device, const QString& pcrs, const QString& pinMemo
+@@ -50,6 +79,54 @@ enrolCommand( const QString& device, const QString& pcrs, const QString& pinMemo
      return command << device;
  }
  
@@ -165,8 +166,10 @@ index c19935c1f..a0bd284cd 100644
 +STATICTEST bool
 +isTouchMissed( const QString& why )
 +{
++    // some keys deny a late touch rather than time it out
 +    return isKeyMissing( why ) || why.contains( QStringLiteral( "FidoActionTimeout" ) )
-+        || why.contains( QStringLiteral( "Token action timeout" ) );
++        || why.contains( QStringLiteral( "Token action timeout" ) )
++        || why.contains( QStringLiteral( "FIDO_ERR_OPERATION_DENIED" ) );
 +}
 +
 +/// @brief Does @p why (a failed enrolment) say the key wants its PIN, or refused it?
@@ -183,7 +186,7 @@ index c19935c1f..a0bd284cd 100644
  /// @brief @p command with the variables @p names read from stdin, a line each, into its environment
  STATICTEST QStringList
  withSecrets( const QStringList& command, const QStringList& names )
-@@ -86,9 +161,9 @@ redactRecoveryKeys( QString text )
+@@ -86,9 +163,9 @@ redactRecoveryKeys( QString text )
      return text.replace( recoveryKeyShape(), QStringLiteral( "<recovery key>" ) );
  }
  
@@ -195,7 +198,7 @@ index c19935c1f..a0bd284cd 100644
  {
      const int first = dump.indexOf( '{' );
      const int last = dump.lastIndexOf( '}' );
-@@ -102,7 +177,7 @@ hasTpm2Token( const QString& dump )
+@@ -102,7 +179,7 @@ hasTpm2Token( const QString& dump )
                                     .toObject();
      for ( auto it = tokens.constBegin(); it != tokens.constEnd(); ++it )
      {
@@ -204,7 +207,7 @@ index c19935c1f..a0bd284cd 100644
          {
              return true;
          }
-@@ -118,6 +193,19 @@ targetLocation()
+@@ -118,6 +195,19 @@ targetLocation()
                                               : Calamares::Utils::RunLocation::RunInTarget;
  }
  
@@ -224,7 +227,7 @@ index c19935c1f..a0bd284cd 100644
  QString
  LuksEnrollJob::enrol( const QString& device,
                        const QString& passphrase,
-@@ -144,16 +232,48 @@ LuksEnrollJob::enrol( const QString& device,
+@@ -144,16 +234,48 @@ LuksEnrollJob::enrol( const QString& device,
          return QStringLiteral( "systemd-cryptenroll exited %1: %2" ).arg( r.getExitCode() ).arg( r.getOutput() );
      }
  
@@ -281,7 +284,7 @@ index c19935c1f..a0bd284cd 100644
  }
  
  QString
-@@ -213,18 +333,49 @@ LuksEnrollJob::exec()
+@@ -213,18 +335,49 @@ LuksEnrollJob::exec()
      // nothing after this job needs the PIN
      gs->remove( QStringLiteral( "luksUnlockPin" ) );
  
@@ -334,7 +337,7 @@ index c19935c1f..a0bd284cd 100644
          return Calamares::JobResult::ok();
      }
  
-@@ -232,14 +383,10 @@ LuksEnrollJob::exec()
+@@ -232,14 +385,10 @@ LuksEnrollJob::exec()
      if ( QFile::exists( root + QStringLiteral( "/crypto_keyfile.bin" ) ) )
      {
          cWarning() << "There is a key file in the target, so the bootloader unlocks LUKS itself.";
@@ -351,7 +354,7 @@ index c19935c1f..a0bd284cd 100644
      {
          Calamares::Utils::Runner help( { QStringLiteral( "systemd-cryptenroll" ), QStringLiteral( "--help" ) } );
          help.setLocation( targetLocation() ).setTimeout( std::chrono::seconds( 10 ) );
-@@ -253,22 +400,62 @@ LuksEnrollJob::exec()
+@@ -253,22 +402,67 @@ LuksEnrollJob::exec()
              pinMemory = QStringLiteral( "1G" );
          }
      }
@@ -414,6 +417,11 @@ index c19935c1f..a0bd284cd 100644
 +                ? tr( "No security key was found. Plug it in and install again, or install without the security "
 +                      "key option.",
 +                      "@info" )
++                : fido2 && isTouchMissed( why )
++                ? tr( "The request was not confirmed on the security key in time for %1. Install again and touch "
++                      "the key when it blinks, or install without the security key option.",
++                      "@info" )
++                      .arg( device )
 +                : m.none.arg( device ) + ' ' + m.again;
 +            return Calamares::JobResult::error( m.failed, detail + '\n' + why );
          }
@@ -424,7 +432,7 @@ index c19935c1f..a0bd284cd 100644
      if ( !m_recoveryKey )
      {
          return Calamares::JobResult::ok();
-@@ -294,11 +481,9 @@ LuksEnrollJob::exec()
+@@ -294,11 +488,9 @@ LuksEnrollJob::exec()
          if ( !why.isEmpty() )
          {
              cWarning() << "Recovery key for" << device << "failed:" << why;
@@ -481,7 +489,7 @@ index c3c6ade2c..a7209f6e2 100644
  
  CALAMARES_PLUGIN_FACTORY_DECLARATION( LuksEnrollJobFactory )
 diff --git a/src/modules/luksenroll/Tests.cpp b/src/modules/luksenroll/Tests.cpp
-index a35779b76..27d0f29a6 100644
+index a35779b76..79ccff9bb 100644
 --- a/src/modules/luksenroll/Tests.cpp
 +++ b/src/modules/luksenroll/Tests.cpp
 @@ -10,6 +10,8 @@
@@ -522,7 +530,7 @@ index a35779b76..27d0f29a6 100644
  };
  
  void
-@@ -113,28 +124,88 @@ LuksEnrollTests::testRedactRecoveryKeys()
+@@ -113,28 +124,101 @@ LuksEnrollTests::testRedactRecoveryKeys()
  }
  
  void
@@ -614,6 +622,19 @@ index a35779b76..27d0f29a6 100644
 +    // a key with a PIN, and none given
 +    QVERIFY( isPinRefused( "varlinkctl exited 1: PIN querying disabled via 'headless' option.\nMethod call failed: "
 +                           "io.systemd.CryptEnroll.PasswordRequired" ) );
++    // a late touch, denied rather than timed out (Security Key C NFC, firmware 5.8.0)
++    const QString denied = QStringLiteral( "varlinkctl exited 1: Initializing FIDO2 credential on security token.\n"
++                                           "(Hint: This might require confirmation of user presence on security "
++                                           "token.)\nFailed to generate FIDO2 credential: FIDO_ERR_OPERATION_DENIED\n"
++                                           "Method call failed: Input/output error\n" );
++    QVERIFY( isTouchMissed( denied ) );
++    QVERIFY( !isKeyMissing( denied ) );
++    QVERIFY( !isPinRefused( denied ) );
++    const QString deniedAssertion
++        = QStringLiteral( "varlinkctl exited 1: Failed to ask token for assertion: FIDO_ERR_OPERATION_DENIED\n" );
++    QVERIFY( isTouchMissed( deniedAssertion ) );
++    QVERIFY( !isKeyMissing( deniedAssertion ) );
++    QVERIFY( !isPinRefused( deniedAssertion ) );
 +    // two keys: no wait, it is not a missing one
 +    QVERIFY( !isKeyMissing( "varlinkctl exited 1: More than one FIDO device found.\nMethod call failed: "
 +                            "io.systemd.CryptEnroll.FidoDeviceNotFound" ) );
