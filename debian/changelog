@@ -2,6 +2,7 @@ calamares (3.4.3-3.1) UNRELEASED; urgency=medium
 
   * Non-maintainer upload.
   * Carry the changes of 3.4.3-2.1 over to 3.4.3-3.
+  * Keep the tests of the patched modules fatal on every architecture.
 
  -- Kel Modderman <kelvmod@gmail.com>  Sat, 12 Dec 2026 16:13:25 +1000
 
