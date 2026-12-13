@@ -25,7 +25,7 @@ index 272263a6f..fff5a9882 100644
 -calamares_add_test(luksenrolltest SOURCES Tests.cpp LuksEnrollJob.cpp)
 +calamares_add_test(luksenrolltest SOURCES Tests.cpp LuksEnrollJob.cpp LIBRARIES ${qtname}::Widgets)
 diff --git a/src/modules/luksenroll/LuksEnrollJob.cpp b/src/modules/luksenroll/LuksEnrollJob.cpp
-index 5536ba7c1..6c945e97f 100644
+index 5536ba7c1..b8839ae23 100644
 --- a/src/modules/luksenroll/LuksEnrollJob.cpp
 +++ b/src/modules/luksenroll/LuksEnrollJob.cpp
 @@ -18,7 +18,9 @@
@@ -103,7 +103,7 @@ index 5536ba7c1..6c945e97f 100644
      if ( !fido2 && wanted.size() > 1 )
      {
          Calamares::Utils::Runner help( { QStringLiteral( "systemd-cryptenroll" ), QStringLiteral( "--help" ) } );
-@@ -460,6 +504,24 @@ LuksEnrollJob::exec()
+@@ -460,6 +504,25 @@ LuksEnrollJob::exec()
                                 .arg( wanted.size() ),
                             qreal( i ) / wanted.size() );
                  why = enrolFido2( device, passphrase, pin, userPresence );
@@ -112,6 +112,7 @@ index 5536ba7c1..6c945e97f 100644
 +                if ( ( pinMissing || isPinWrong( why ) ) && pinAsks < 3 )
 +                {
 +                    ++pinAsks;
++                    setStatus( tr( "Type your security key PIN…", "@status" ), qreal( i ) / wanted.size() );
 +                    const QString asked = askPin(
 +                        pinMissing ? tr( "The security key has a PIN. Type it to set up the key.", "@label" )
 +                                   : tr( "The security key refused the PIN. Type it again. After too many wrong PINs "
