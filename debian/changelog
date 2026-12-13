@@ -5,6 +5,9 @@ calamares (3.4.3-3.1) UNRELEASED; urgency=medium
   * Keep the tests of the patched modules fatal on every architecture.
   * Ask again for a touch the security key denied, as for one it timed
     out.
+  * A security key install keeps Next off until exactly one key is
+    plugged in, and says which key problem stopped it.
+  * Ask for the security key's PIN again when it is missing or wrong.
 
  -- Kel Modderman <kelvmod@gmail.com>  Sat, 12 Dec 2026 16:13:25 +1000
 

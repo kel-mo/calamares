@@ -1,0 +1,142 @@
+Description: Ask for the security key's PIN when it is missing or wrong
+ The PIN is tried once, as typed on the partition page. When the key
+ says it has one and none was given, or refuses it, luksenroll asks for
+ it in a dialog and enrols again, up to three times per install. The
+ key's block after three wrong PINs in a row is not asked past. Cancel,
+ or an empty PIN, fails the install as before.
+ .
+Author: Kel Modderman <kelvmod@gmail.com>
+Forwarded: not-needed
+Last-Update: 2026-12-13
+---
+diff --git a/src/modules/luksenroll/CMakeLists.txt b/src/modules/luksenroll/CMakeLists.txt
+index 272263a6f..fff5a9882 100644
+--- a/src/modules/luksenroll/CMakeLists.txt
++++ b/src/modules/luksenroll/CMakeLists.txt
+@@ -8,7 +8,9 @@ calamares_add_plugin(luksenroll
+     EXPORT_MACRO PLUGINDLLEXPORT_PRO
+     SOURCES
+         LuksEnrollJob.cpp
++    LINK_PRIVATE_LIBRARIES
++        ${qtname}::Widgets
+     SHARED_LIB
+ )
+ 
+-calamares_add_test(luksenrolltest SOURCES Tests.cpp LuksEnrollJob.cpp)
++calamares_add_test(luksenrolltest SOURCES Tests.cpp LuksEnrollJob.cpp LIBRARIES ${qtname}::Widgets)
+diff --git a/src/modules/luksenroll/LuksEnrollJob.cpp b/src/modules/luksenroll/LuksEnrollJob.cpp
+index d2a63d8be..d11151729 100644
+--- a/src/modules/luksenroll/LuksEnrollJob.cpp
++++ b/src/modules/luksenroll/LuksEnrollJob.cpp
+@@ -18,7 +18,9 @@
+ #include "utils/System.h"
+ #include "utils/Variant.h"
+ 
++#include <QApplication>
+ #include <QFile>
++#include <QInputDialog>
+ #include <QJsonDocument>
+ #include <QJsonObject>
+ #include <QRegularExpression>
+@@ -64,6 +66,47 @@ LuksEnrollJob::setStatus( const QString& status, qreal done )
+     Q_EMIT progress( done );
+ }
+ 
++/// @brief The security key's PIN, typed in a dialog; empty when cancelled, or with no GUI
++QString
++LuksEnrollJob::askPin( const QString& text ) const
++{
++    if ( !qobject_cast< QApplication* >( QCoreApplication::instance() ) )
++    {
++        return QString();
++    }
++    QString pin;
++    const auto ask = [ & ]
++    {
++        // the installer may not have the focus: then its visible window
++        QWidget* parent = QApplication::activeWindow();
++        const auto windows = QApplication::topLevelWidgets();
++        for ( auto it = windows.cbegin(); !parent && it != windows.cend(); ++it )
++        {
++            if ( ( *it )->isVisible() )
++            {
++                parent = *it;
++            }
++        }
++        bool ok = false;
++        pin = QInputDialog::getText(
++            parent, tr( "Security key PIN", "@title" ), text, QLineEdit::Password, QString(), &ok );
++        if ( !ok )
++        {
++            pin.clear();
++        }
++    };
++    // jobs run on their own thread, a dialog only on the GUI one
++    if ( QThread::currentThread() == qApp->thread() )
++    {
++        ask();
++    }
++    else
++    {
++        QMetaObject::invokeMethod( qApp, ask, Qt::BlockingQueuedConnection );
++    }
++    return pin;
++}
++
+ /// @brief The systemd-cryptenroll command for @p device
+ STATICTEST QStringList
+ enrolCommand( const QString& device, const QString& pcrs, const QString& pinMemory )
+@@ -368,7 +411,7 @@ LuksEnrollJob::exec()
+             "LuksEnroll", "No GlobalStorage defined.", Calamares::JobResult::InvalidConfiguration );
+     }
+ 
+-    const QString pin = Calamares::String::obscure( gs->value( QStringLiteral( "luksUnlockPin" ) ).toString() );
++    QString pin = Calamares::String::obscure( gs->value( QStringLiteral( "luksUnlockPin" ) ).toString() );
+     // nothing after this job needs the PIN
+     gs->remove( QStringLiteral( "luksUnlockPin" ) );
+ 
+@@ -425,6 +468,7 @@ LuksEnrollJob::exec()
+         return Calamares::JobResult::error( m.failed, m.keyFile );
+     }
+     QString pinMemory;
++    int pinAsks = 0;
+     if ( !fido2 && wanted.size() > 1 )
+     {
+         Calamares::Utils::Runner help( { QStringLiteral( "systemd-cryptenroll" ), QStringLiteral( "--help" ) } );
+@@ -460,6 +504,24 @@ LuksEnrollJob::exec()
+                                .arg( wanted.size() ),
+                            qreal( i ) / wanted.size() );
+                 why = enrolFido2( device, passphrase, pin, userPresence );
++                // a PIN missing or refused is asked for, but not past the key's own block
++                const bool pinMissing = isPinMissing( why );
++                if ( ( pinMissing || isPinWrong( why ) ) && pinAsks < 3 )
++                {
++                    ++pinAsks;
++                    const QString asked = askPin(
++                        pinMissing ? tr( "The security key has a PIN. Type it to set up the key.", "@label" )
++                                   : tr( "The security key refused the PIN. Type it again. After too many wrong PINs "
++                                         "the key locks until it is reset, and a reset erases it.",
++                                         "@label" ) );
++                    if ( !asked.isEmpty() )
++                    {
++                        cDebug() << "A PIN was typed for" << device << "- enrolling again";
++                        pin = asked;
++                        --attempt;
++                        continue;
++                    }
++                }
+                 if ( why.isEmpty() || attempt == 3 || !isTouchMissed( why ) )
+                 {
+                     break;
+diff --git a/src/modules/luksenroll/LuksEnrollJob.h b/src/modules/luksenroll/LuksEnrollJob.h
+index a7209f6e2..ddf0df50d 100644
+--- a/src/modules/luksenroll/LuksEnrollJob.h
++++ b/src/modules/luksenroll/LuksEnrollJob.h
+@@ -39,6 +39,7 @@ private:
+     enrol( const QString& device, const QString& passphrase, const QString& pin, const QString& pinMemory ) const;
+     QString enrolFido2( const QString& device, const QString& passphrase, const QString& pin, bool userPresence ) const;
+     void setStatus( const QString& status, qreal done );
++    QString askPin( const QString& text ) const;
+     QString enrolRecoveryKey( const QString& device, const QString& passphrase, QString& key ) const;
+     QString enrolPassword( const QString& device, const QString& passphrase, const QString& password ) const;
+ 

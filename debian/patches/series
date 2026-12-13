@@ -8,6 +8,7 @@ partition-summary-encrypted.patch
 luksenroll-rename.patch
 luksenroll-recovery-key.patch
 luksenroll-fido2.patch
+luksenroll-pin-dialog.patch
 umount-stacked-mounts.patch
 clearmounts-stacked-only.patch
 essential-lvs.patch
