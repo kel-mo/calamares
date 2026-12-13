@@ -11,7 +11,8 @@ Description: Unlock with a security key (FIDO2) as with the TPM and a PIN
  recovery key unlocks the disk when the security key is lost or broken.
  The partition page keeps Next off, with an error icon, until exactly
  one key is plugged in, and a failed enrolment says which key problem
- stopped it.
+ stopped it. The summary asks the user to stay at the computer for the
+ touch.
  .
 Author: Kel Modderman <kelvmod@gmail.com>
 Forwarded: not-yet
@@ -1443,10 +1444,10 @@ index 2f6f091a3..1fe077a0f 100644
   </widget>
   <resources/>
 diff --git a/src/modules/partition/jobs/FillGlobalStorageJob.cpp b/src/modules/partition/jobs/FillGlobalStorageJob.cpp
-index 0c2ca2885..e16e28a32 100644
+index 0c2ca2885..b2042c331 100644
 --- a/src/modules/partition/jobs/FillGlobalStorageJob.cpp
 +++ b/src/modules/partition/jobs/FillGlobalStorageJob.cpp
-@@ -304,6 +304,13 @@ FillGlobalStorageJob::prettyDescription() const
+@@ -304,6 +304,16 @@ FillGlobalStorageJob::prettyDescription() const
                                        "with the <strong>TPM and a PIN</strong>",
                                        "@info" ) );
                  }
@@ -1455,6 +1456,9 @@ index 0c2ca2885..e16e28a32 100644
 +                    //: "security key" as in the checkbox "Unlock with a security key"
 +                    lines.append( tr( "The system partition is <strong>encrypted</strong>, and unlocked at boot "
 +                                      "with a <strong>security key</strong>",
++                                      "@info" ) );
++                    lines.append( tr( "<strong>Stay at the computer</strong>: the install asks you to touch the "
++                                      "security key",
 +                                      "@info" ) );
 +                }
                  else
