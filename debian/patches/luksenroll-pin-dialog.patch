@@ -25,7 +25,7 @@ index 272263a6f..fff5a9882 100644
 -calamares_add_test(luksenrolltest SOURCES Tests.cpp LuksEnrollJob.cpp)
 +calamares_add_test(luksenrolltest SOURCES Tests.cpp LuksEnrollJob.cpp LIBRARIES ${qtname}::Widgets)
 diff --git a/src/modules/luksenroll/LuksEnrollJob.cpp b/src/modules/luksenroll/LuksEnrollJob.cpp
-index d2a63d8be..d11151729 100644
+index 5536ba7c1..6c945e97f 100644
 --- a/src/modules/luksenroll/LuksEnrollJob.cpp
 +++ b/src/modules/luksenroll/LuksEnrollJob.cpp
 @@ -18,7 +18,9 @@

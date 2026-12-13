@@ -1,15 +1,16 @@
 Description: Unlock with a security key (FIDO2) as with the TPM and a PIN
  With fido2Unlock in partition.conf, "Unlock with a security key" shows
  beside "Unlock with the TPM and a PIN"; ticking either clears the
- other, and a field takes the key's PIN if it has one. Each LUKS volume
- gets a FIDO2 token through systemd-cryptenroll on Varlink, which tries
- the PIN once; the install asks for a touch, and asks again for a missed
- one (a late touch some keys deny counts as one), three times in all.
- Swap is enrolled without user presence, so a boot needs one touch and
- the PIN once. fstab puts fido2-device=auto in crypttab. The finished
- page says the recovery key unlocks the disk when the security key is
- lost or broken. The partition page keeps Next off until exactly one
- key is plugged in, and a failed enrolment says which key problem
+ other, and a field takes the key's PIN if it has one. A key that has a
+ PIN is enrolled only with it. Each LUKS volume gets a FIDO2 token
+ through systemd-cryptenroll on Varlink, which tries the PIN once; the
+ install asks for a touch, and asks again for a missed one (a late touch
+ some keys deny counts as one), three times in all. Swap is enrolled
+ without user presence, so a boot needs one touch and the PIN once.
+ fstab puts fido2-device=auto in crypttab. The finished page says the
+ recovery key unlocks the disk when the security key is lost or broken.
+ The partition page keeps Next off, with an error icon, until exactly
+ one key is plugged in, and a failed enrolment says which key problem
  stopped it.
  .
 Author: Kel Modderman <kelvmod@gmail.com>
@@ -75,7 +76,7 @@ index 3d5e04fe5..fbfaa1035 100755
  
          return dict(
 diff --git a/src/modules/luksenroll/LuksEnrollJob.cpp b/src/modules/luksenroll/LuksEnrollJob.cpp
-index c19935c1f..d2a63d8be 100644
+index c19935c1f..5536ba7c1 100644
 --- a/src/modules/luksenroll/LuksEnrollJob.cpp
 +++ b/src/modules/luksenroll/LuksEnrollJob.cpp
 @@ -11,6 +11,7 @@
@@ -144,7 +145,7 @@ index c19935c1f..d2a63d8be 100644
 +    QJsonObject parameters { { QStringLiteral( "node" ), device },
 +                             { QStringLiteral( "mechanism" ), QStringLiteral( "fido2" ) },
 +                             { QStringLiteral( "unlockPassword" ), passphrase },
-+                             { QStringLiteral( "fido2WithClientPin" ), !pin.isEmpty() },
++                             { QStringLiteral( "fido2WithClientPin" ), true },
 +                             { QStringLiteral( "fido2WithUserPresence" ), userPresence } };
 +    if ( !pin.isEmpty() )
 +    {
@@ -546,7 +547,7 @@ index c3c6ade2c..a7209f6e2 100644
  
  CALAMARES_PLUGIN_FACTORY_DECLARATION( LuksEnrollJobFactory )
 diff --git a/src/modules/luksenroll/Tests.cpp b/src/modules/luksenroll/Tests.cpp
-index a35779b76..f37eb5d2c 100644
+index a35779b76..4a2b75524 100644
 --- a/src/modules/luksenroll/Tests.cpp
 +++ b/src/modules/luksenroll/Tests.cpp
 @@ -10,6 +10,8 @@
@@ -655,7 +656,7 @@ index a35779b76..f37eb5d2c 100644
 +
 +    const QJsonObject noPin = parse( fido2VarlinkParameters( "/dev/vda3", passphrase, QString(), false ) );
 +    QVERIFY( !noPin.contains( "fido2Pin" ) );
-+    QCOMPARE( noPin.value( "fido2WithClientPin" ).toBool(), false );
++    QCOMPARE( noPin.value( "fido2WithClientPin" ).toBool(), true );
 +    QCOMPARE( noPin.value( "fido2WithUserPresence" ).toBool(), false );
 +}
 +
@@ -1000,7 +1001,7 @@ index 6cd0d2612..dfd90e35e 100644
      if ( m_config->installChoice() == InstallChoice::Alongside )
      {
 diff --git a/src/modules/partition/gui/EncryptWidget.cpp b/src/modules/partition/gui/EncryptWidget.cpp
-index 39c296bc6..b5e2faaff 100644
+index 39c296bc6..a083d228e 100644
 --- a/src/modules/partition/gui/EncryptWidget.cpp
 +++ b/src/modules/partition/gui/EncryptWidget.cpp
 @@ -13,6 +13,7 @@
@@ -1087,17 +1088,13 @@ index 39c296bc6..b5e2faaff 100644
      // no stateChanged: ChoicePage calls this holding its preview lock
      updateState( false );
  }
-@@ -203,22 +230,66 @@ EncryptWidget::tpm2Pin() const
+@@ -203,22 +230,67 @@ EncryptWidget::tpm2Pin() const
  }
  
  void
 -EncryptWidget::updateTpm2Row()
 +EncryptWidget::setFido2Offered( bool offered )
- {
--    // the row comes with the passphrase fields, the PIN fields with the box
--    const bool row = m_tpm2Offered && m_filesystem != FileSystem::Zfs && !m_ui->m_passphraseLineEdit->isHidden();
--    const bool pin = row && m_ui->m_tpm2CheckBox->isChecked();
--    m_ui->m_tpm2CheckBox->setVisible( row );
++{
 +    if ( offered == m_fido2Offered )
 +    {
 +        return;
@@ -1133,7 +1130,11 @@ index 39c296bc6..b5e2faaff 100644
 +
 +void
 +EncryptWidget::updateUnlockRows()
-+{
+ {
+-    // the row comes with the passphrase fields, the PIN fields with the box
+-    const bool row = m_tpm2Offered && m_filesystem != FileSystem::Zfs && !m_ui->m_passphraseLineEdit->isHidden();
+-    const bool pin = row && m_ui->m_tpm2CheckBox->isChecked();
+-    m_ui->m_tpm2CheckBox->setVisible( row );
 +    // the rows come with the passphrase fields, the PIN fields with their box
 +    const bool fields = m_filesystem != FileSystem::Zfs && !m_ui->m_passphraseLineEdit->isHidden();
 +    const bool tpm2Row = m_tpm2Offered && fields;
@@ -1147,6 +1148,7 @@ index 39c296bc6..b5e2faaff 100644
 +    m_ui->m_fido2CheckBox->setVisible( fido2Row );
 +    m_ui->m_fido2PinLineEdit->setVisible( fido2Row && m_ui->m_fido2CheckBox->isChecked() );
 +    m_ui->m_fido2StatusLabel->setVisible( fido2Row && m_ui->m_fido2CheckBox->isChecked() );
++    m_ui->m_fido2IconLabel->setVisible( fido2Row && m_ui->m_fido2CheckBox->isChecked() );
 +    const int rows = 1 + ( tpm2Row ? 1 : 0 ) + ( fido2Row ? 1 : 0 );
 +    setFixedHeight( rows * m_lineHeight + ( rows - 1 ) * qMax( 0, layout()->spacing() ) );
 +    updateFido2Watch();
@@ -1160,7 +1162,7 @@ index 39c296bc6..b5e2faaff 100644
      onPassphraseEdited();  // For the tooltip
  }
  
-@@ -323,32 +394,138 @@ EncryptWidget::onCheckBoxStateChanged( Calamares::checkBoxStateType checked )
+@@ -323,32 +395,146 @@ EncryptWidget::onCheckBoxStateChanged( Calamares::checkBoxStateType checked )
      m_ui->m_passphraseLineEdit->clear();
      m_ui->m_confirmLineEdit->clear();
      m_ui->m_iconLabel->clear();
@@ -1184,7 +1186,7 @@ index 39c296bc6..b5e2faaff 100644
 -    updateTpm2Row();
 +    m_ui->m_pinIconLabel->clear();
 +}
-+
+ 
 +void
 +EncryptWidget::clearFido2( bool untick )
 +{
@@ -1195,7 +1197,7 @@ index 39c296bc6..b5e2faaff 100644
 +    }
 +    m_ui->m_fido2PinLineEdit->clear();
 +}
- 
++
 +void
 +EncryptWidget::onTpm2CheckBoxStateChanged( Calamares::checkBoxStateType checked )
 +{
@@ -1265,6 +1267,14 @@ index 39c296bc6..b5e2faaff 100644
 +        status = tr( "Unplug all but one security key.", "@info" );
 +    }
 +    m_ui->m_fido2StatusLabel->setText( status );
++    if ( status.isEmpty() )
++    {
++        m_ui->m_fido2IconLabel->clear();
++    }
++    else
++    {
++        applyPixmap( m_ui->m_fido2IconLabel, Calamares::StatusError );
++    }
 +}
 +
 +void
@@ -1368,10 +1378,10 @@ index 8fc06883f..321ed02a3 100644
  
  #endif  // ENCRYPTWIDGET_H
 diff --git a/src/modules/partition/gui/EncryptWidget.ui b/src/modules/partition/gui/EncryptWidget.ui
-index 2f6f091a3..2319ddde3 100644
+index 2f6f091a3..1fe077a0f 100644
 --- a/src/modules/partition/gui/EncryptWidget.ui
 +++ b/src/modules/partition/gui/EncryptWidget.ui
-@@ -155,6 +155,50 @@ SPDX-License-Identifier: GPL-3.0-or-later
+@@ -155,6 +155,60 @@ SPDX-License-Identifier: GPL-3.0-or-later
     </item>
     </layout>
     </item>
@@ -1416,6 +1426,16 @@ index 2f6f091a3..2319ddde3 100644
 +      </size>
 +     </property>
 +    </spacer>
++   </item>
++   <item>
++    <widget class="QLabel" name="m_fido2IconLabel">
++     <property name="text">
++      <string/>
++     </property>
++     <property name="alignment">
++      <set>Qt::AlignCenter</set>
++     </property>
++    </widget>
 +   </item>
 +   </layout>
 +   </item>
