@@ -14,6 +14,9 @@ calamares (3.4.3-3.1) UNRELEASED; urgency=medium
     one, is plugged in.
   * The summary asks you to stay at the computer, because the install
     asks you to touch the security key.
+  * The installed system's crypttab lists every encrypted volume it
+    needs again, such as another PV of its volume group or another
+    device of a multi-device btrfs.
 
  -- Kel Modderman <kelvmod@gmail.com>  Sat, 12 Dec 2026 16:13:25 +1000
 
