@@ -18,6 +18,8 @@ calamares (3.4.3-3.1) UNRELEASED; urgency=medium
     needs again, such as another PV of its volume group or another
     device of a multi-device btrfs.
   * Changing the partitioning choice no longer crashes the installer.
+  * The installer no longer crashes now and then while it copies the
+    system.
 
  -- Kel Modderman <kelvmod@gmail.com>  Sat, 12 Dec 2026 16:13:25 +1000
 

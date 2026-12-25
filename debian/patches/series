@@ -17,3 +17,4 @@ reuse-home-unmatched.patch
 scanning-dialog-no-esc.patch
 scanning-dialog-until-callback.patch
 partition-revert-gui-thread.patch
+job-progress-direct.patch

@@ -1,0 +1,28 @@
+Description: Collect a job's progress text in the job thread
+ JobThread is an object of the GUI thread, so the automatic connection to
+ Job::progress is a queued one, and emitProgress() runs in the GUI
+ thread. There it copies the text that prettyStatusMessage() returns
+ while the job may be replacing it, and counts up in memory the job
+ thread has just freed. The next malloc() can then abort with
+ "unaligned tcache chunk detected", mostly while unpackfsc reports its
+ files.
+ .
+ Connect directly, so emitProgress() runs in the thread that reports.
+ That is the job thread, except for two partition jobs, which report
+ from the GUI thread as before. emitProgress() already queues its result
+ to the GUI thread.
+Author: Kel Modderman <kelvmod@gmail.com>
+Forwarded: not-yet
+Last-Update: 2026-12-26
+---
+--- a/src/libcalamares/JobQueue.cpp
++++ b/src/libcalamares/JobQueue.cpp
+@@ -436,7 +436,7 @@ public:
+                          << ')';
+                 o.refresh();  // So next time it shows the function header again
+                 emitProgress( 0.0 );  // 0% for *this job*
+-                connect( jobitem.job.data(), &Job::progress, this, &JobThread::emitProgress );
++                connect( jobitem.job.data(), &Job::progress, this, &JobThread::emitProgress, Qt::DirectConnection );
+                 auto result = jobitem.job->exec();
+                 if ( !failureEncountered && !result )
+                 {
