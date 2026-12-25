@@ -14,3 +14,6 @@ clearmounts-stacked-only.patch
 essential-lvs.patch
 fstab-crypttab-in-use.patch
 reuse-home-unmatched.patch
+scanning-dialog-no-esc.patch
+scanning-dialog-until-callback.patch
+partition-revert-gui-thread.patch

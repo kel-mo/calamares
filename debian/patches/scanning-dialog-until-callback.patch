@@ -1,0 +1,22 @@
+Description: Keep the scanning dialog until its callback is done
+ The callback can change the partitions, for example with
+ doAutopartition(). KPMcore runs an event loop while it waits for its
+ commands, so without the dialog the user can click on something else
+ halfway.
+Author: Kel Modderman <kelvmod@gmail.com>
+Forwarded: not-yet
+Last-Update: 2026-12-25
+---
+--- a/src/modules/partition/gui/ScanningDialog.cpp
++++ b/src/modules/partition/gui/ScanningDialog.cpp
+@@ -53,9 +53,9 @@
+              [ watcher, theDialog, callback ]
+              {
+                  watcher->deleteLater();
++                 callback();
+                  theDialog->hide();
+                  theDialog->deleteLater();
+-                 callback();
+              } );
+ 
+     watcher->setFuture( future );

@@ -1,0 +1,85 @@
+Description: Replace a reverted device in the GUI thread
+ revertDevice() runs in a worker thread. It scans the disk again, then
+ deletes the old Device with its Partitions, while the views in the GUI
+ thread still paint from them. That can crash Calamares, for example in
+ ColorUtils::colorForPartition() called from
+ PartitionLabelsView::paintEvent().
+ .
+ Leave the slow scan in the worker, and let the GUI thread replace the
+ device. The model gets the new device before the old one is deleted,
+ and PartitionModel::init() unlocks before it ends the reset, because
+ the views now read the model right away.
+Author: Kel Modderman <kelvmod@gmail.com>
+Forwarded: not-yet
+Last-Update: 2026-12-25
+---
+--- a/src/modules/partition/core/PartitionCoreModule.cpp
++++ b/src/modules/partition/core/PartitionCoreModule.cpp
+@@ -1112,7 +1112,7 @@
+         ++it;
+     }
+ 
+-    refreshAfterModelChange();
++    QMetaObject::invokeMethod( this, &PartitionCoreModule::refreshAfterModelChange, Qt::BlockingQueuedConnection );
+ }
+ 
+ 
+@@ -1126,11 +1126,21 @@
+     {
+         return;
+     }
+-    devInfo->forgetChanges();
+     CoreBackend* backend = CoreBackendManager::self()->backend();
+     Device* newDev = backend->scanDevice( devInfo->device->deviceNode() );
+-    devInfo->device.reset( newDev );
++    // The views paint from the old device, so only the GUI thread can replace it
++    QMetaObject::invokeMethod(
++        this, [ = ] { replaceDevice( devInfo, newDev, individualRevert ); }, Qt::BlockingQueuedConnection );
++}
++
++
++void
++PartitionCoreModule::replaceDevice( DeviceInfo* devInfo, Device* newDev, bool individualRevert )
++{
++    Device* dev = devInfo->device.data();
++    devInfo->forgetChanges();
+     devInfo->partitionModel->init( newDev, m_osproberLines );
++    devInfo->device.reset( newDev );
+ 
+     m_deviceModel->swapDevice( dev, newDev );
+ 
+--- a/src/modules/partition/core/PartitionCoreModule.h
++++ b/src/modules/partition/core/PartitionCoreModule.h
+@@ -217,6 +217,9 @@
+      *
+      * When @p individualRevert is true, calls refreshAfterModelChange(),
+      * used to reduce number of refreshes when calling revertAllDevices().
++     *
++     * Call this and revertAllDevices() from a worker thread: they scan there,
++     * and wait for the GUI thread to replace the device.
+      */
+     void revertDevice( Device* dev, bool individualRevert = true );
+     void asyncRevertDevice( Device* dev, std::function< void() > callback );  //like revertDevice, but asynchronous
+@@ -253,6 +256,7 @@
+ 
+ private:
+     void refreshAfterModelChange();
++    void replaceDevice( DeviceInfo* devInfo, Device* newDev, bool individualRevert );
+ 
+     void doInit();
+     void updateHasRootMountPoint();
+--- a/src/modules/partition/core/PartitionModel.cpp
++++ b/src/modules/partition/core/PartitionModel.cpp
+@@ -58,11 +58,9 @@
+ void
+ PartitionModel::init( Device* device, const OsproberEntryList& osproberEntries )
+ {
+-    QMutexLocker lock( &m_lock );
+-    beginResetModel();
++    ResetHelper helper( this );
+     m_device = device;
+     m_osproberEntries = osproberEntries;
+-    endResetModel();
+ }
+ 
+ int
