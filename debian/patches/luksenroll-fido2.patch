@@ -1423,7 +1423,7 @@ index 2f6f091a3..1fe077a0f 100644
 +     <property name="sizeHint" stdset="0">
 +      <size>
 +       <width>40</width>
-+       <height>20</height>
++       <height>0</height>
 +      </size>
 +     </property>
 +    </spacer>

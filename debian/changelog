@@ -20,6 +20,8 @@ calamares (3.4.3-3.1) UNRELEASED; urgency=medium
   * Changing the partitioning choice no longer crashes the installer.
   * The installer no longer crashes now and then while it copies the
     system.
+  * The encryption options on the partitions page are no longer cut off
+    or squeezed.
 
  -- Kel Modderman <kelvmod@gmail.com>  Sat, 12 Dec 2026 16:13:25 +1000
 
