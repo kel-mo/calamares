@@ -22,6 +22,8 @@ calamares (3.4.3-3.1) UNRELEASED; urgency=medium
     system.
   * The encryption options on the partitions page are no longer cut off
     or squeezed.
+  * The timezone is guessed again when the location page opens, for a
+    network that came up after the installer.
 
  -- Kel Modderman <kelvmod@gmail.com>  Sat, 12 Dec 2026 16:13:25 +1000
 

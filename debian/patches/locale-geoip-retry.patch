@@ -1,0 +1,78 @@
+Description: Look the timezone up again when the location page opens
+ The lookup runs once, when Calamares has started. Without a network at
+ that moment there is no second one, so a user who connects to Wi-Fi from
+ the running installer gets the configured timezone, New York.
+ .
+ Query again when the location page opens for the first time and no
+ lookup has finished or is running. The answer moves the location, unless
+ the user has picked another one by then.
+Author: Kel Modderman <kelvmod@gmail.com>
+Forwarded: not-yet
+Last-Update: 2026-12-27
+---
+--- a/src/modules/locale/Config.cpp
++++ b/src/modules/locale/Config.cpp
+@@ -234,6 +234,11 @@ Config::setCurrentLocation()
+     if ( !m_currentLocation && m_startingTimezone.isValid() )
+     {
+         setCurrentLocation( m_startingTimezone );
++        // There may be a network by now
++        if ( m_geoip && m_geoip->isValid() && !m_geoipWatcher )
++        {
++            queryGeoIP();
++        }
+     }
+     if ( !m_selectedLocaleConfiguration.explicit_lang )
+     {
+@@ -560,23 +565,36 @@ Config::startGeoIP()
+         Calamares::Network::Manager network;
+         if ( network.hasInternet() || network.synchronousPing( m_geoip->url() ) )
+         {
+-            using Watcher = QFutureWatcher< Calamares::GeoIP::RegionZonePair >;
+-            m_geoipWatcher = std::make_unique< Watcher >();
+-            m_geoipWatcher->setFuture( m_geoip->query() );
+-            connect( m_geoipWatcher.get(), &Watcher::finished, this, &Config::completeGeoIP );
++            queryGeoIP();
+         }
+     }
+ }
+ 
++void
++Config::queryGeoIP()
++{
++    using Watcher = QFutureWatcher< Calamares::GeoIP::RegionZonePair >;
++    m_geoipWatcher = std::make_unique< Watcher >();
++    m_geoipWatcher->setFuture( m_geoip->query() );
++    connect( m_geoipWatcher.get(), &Watcher::finished, this, &Config::completeGeoIP );
++}
++
+ void
+ Config::completeGeoIP()
+ {
+-    if ( !currentLocation() )
++    // The location page may have opened with the configured timezone already
++    const auto* location = currentLocation();
++    if ( !location
++         || ( location->region() == m_startingTimezone.region() && location->zone() == m_startingTimezone.zone() ) )
+     {
+         auto r = m_geoipWatcher->result();
+         if ( r.isValid() )
+         {
+             m_startingTimezone = r;
++            if ( location )
++            {
++                setCurrentLocation( r );
++            }
+         }
+         else
+         {
+--- a/src/modules/locale/Config.h
++++ b/src/modules/locale/Config.h
+@@ -190,6 +190,7 @@ private:
+ 
+     // Implementation details for doing GeoIP lookup
+     void startGeoIP();
++    void queryGeoIP();
+     void completeGeoIP();
+     std::unique_ptr< QFutureWatcher< Calamares::GeoIP::RegionZonePair > > m_geoipWatcher;
+ };
