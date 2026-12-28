@@ -12,7 +12,7 @@ Description: Collect a job's progress text in the job thread
  from the GUI thread as before. emitProgress() already queues its result
  to the GUI thread.
 Author: Kel Modderman <kelvmod@gmail.com>
-Forwarded: not-yet
+Forwarded: https://codeberg.org/Calamares/calamares/pulls/2573
 Last-Update: 2026-12-26
 ---
 --- a/src/libcalamares/JobQueue.cpp
