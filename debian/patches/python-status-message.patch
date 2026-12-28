@@ -1,0 +1,177 @@
+Description: Show the status messages of Python jobs again
+ Python::Job::emitProgress() has a TODO where the Boost version of it
+ calls the script's pretty_status_message(). A Python job so shows its
+ pretty_name() all the time, however long it runs and whatever it has to
+ say.
+ .
+ Call it whenever the script reports progress, as the Boost version does.
+ A message that is empty or not text is ignored, and an exception in the
+ function is logged: it must not fail the job. The tests are new.
+ .
+ Needs job-progress-direct.patch: the message is now replaced while the
+ job runs, and only then does the GUI thread not read it.
+Author: Kel Modderman <kelvmod@gmail.com>
+Forwarded: not-yet
+Last-Update: 2026-12-28
+---
+--- a/src/libcalamares/CMakeLists.txt
++++ b/src/libcalamares/CMakeLists.txt
+@@ -239,6 +239,10 @@ if(KPMcore_FOUND)
+     calamares_add_test(libcalamarespartitionkpmtest SOURCES partition/KPMTests.cpp LIBRARIES calamares::kpmcore)
+ endif()
+ 
++if(WITH_PYTHON AND WITH_PYBIND11)
++    calamares_add_test(libcalamarespythontest SOURCES pybind11/Tests.cpp)
++endif()
++
+ calamares_add_test(libcalamaresutilstest SOURCES utils/Tests.cpp utils/Permissions.cpp utils/Runner.cpp)
+ 
+ calamares_add_test(libcalamaresutilspathstest SOURCES utils/TestPaths.cpp)
+--- a/src/libcalamares/pybind11/PythonJob.cpp
++++ b/src/libcalamares/pybind11/PythonJob.cpp
+@@ -81,6 +81,31 @@ getPrettyNameFromScope( const py::dict& scope )
+     return QString();
+ }
+ 
++/** @brief What the script's pretty_status_message() returns, if it has one */
++QString
++getStatusMessageFromScope( const py::dict& scope )
++{
++    static constexpr char key_status[] = "pretty_status_message";
++    if ( scope.contains( key_status ) )
++    {
++        try
++        {
++            const auto s = scope[ key_status ]().cast< std::string >();
++            return QString::fromUtf8( s.c_str() ).trimmed();
++        }
++        catch ( const py::cast_error& )
++        {
++            // Not a string: ignore, the job keeps the message it has
++        }
++        catch ( const py::error_already_set& e )
++        {
++            // The message is only cosmetic, it must not fail the job
++            cWarning() << "Error in" << key_status << e.what();
++        }
++    }
++    return QString();
++}
++
+ void
+ populate_utils( py::module_& m )
+ {
+@@ -404,7 +429,13 @@ Job::configuration() const
+ void
+ Job::emitProgress( double progressValue )
+ {
+-    // TODO: update prettyname
++    // This is called from JobProxy, by the running script. That is in the job
++    // thread, so it is safe to call back into the script.
++    const auto message = getStatusMessageFromScope( py::module_::import( "__main__" ).attr( "__dict__" ) );
++    if ( !message.isEmpty() )
++    {
++        m_d->description = message;
++    }
+     emit progress( progressValue );
+ }
+ 
+--- /dev/null
++++ b/src/libcalamares/pybind11/Tests.cpp
+@@ -0,0 +1,96 @@
++/* === This file is part of Calamares - <https://calamares.io> ===
++ *
++ *   SPDX-FileCopyrightText: 2026 Kel Modderman <kelvmod@gmail.com>
++ *   SPDX-License-Identifier: GPL-3.0-or-later
++ *
++ *   Calamares is Free Software: see the License-Identifier above.
++ *
++ */
++
++#include "JobQueue.h"
++#include "pybind11/PythonJob.h"
++#include "utils/Logger.h"
++
++#include <QtTest/QtTest>
++
++class PythonJobTests : public QObject
++{
++    Q_OBJECT
++public:
++    PythonJobTests() {}
++    ~PythonJobTests() override {}
++private Q_SLOTS:
++    void initTestCase();
++
++    void testStatusMessage_data();
++    /// Test the status message that goes with each progress report
++    void testStatusMessage();
++};
++
++void
++PythonJobTests::initTestCase()
++{
++    Logger::setupLogLevel( Logger::LOGDEBUG );
++}
++
++void
++PythonJobTests::testStatusMessage_data()
++{
++    QTest::addColumn< QString >( "function" );
++    QTest::addColumn< QString >( "message" );
++
++    // First the message is changed to "before"
++    const QString before = QStringLiteral( "before" );
++    QTest::newRow( "none" ) << QString() << QStringLiteral( "Name" );
++    QTest::newRow( "text" ) << QStringLiteral( "lambda: ' Größe ' " ) << QStringLiteral( "Größe" );
++    QTest::newRow( "empty" ) << QStringLiteral( "lambda: ''" ) << before;
++    QTest::newRow( "None" ) << QStringLiteral( "lambda: None" ) << before;
++    QTest::newRow( "number" ) << QStringLiteral( "lambda: 5" ) << before;
++    QTest::newRow( "not UTF-8" ) << QStringLiteral( "lambda: '\\udcff'" ) << before;
++    QTest::newRow( "raises" ) << QStringLiteral( "lambda: 1 / 0" ) << before;
++    QTest::newRow( "no function" ) << QStringLiteral( "'text'" ) << before;
++}
++
++void
++PythonJobTests::testStatusMessage()
++{
++    QFETCH( QString, function );
++    QFETCH( QString, message );
++
++    QTemporaryDir dir;
++    QVERIFY( dir.isValid() );
++    QFile script( dir.filePath( "main.py" ) );
++    QVERIFY( script.open( QIODevice::WriteOnly ) );
++    script.write( "import libcalamares\n"
++                  "def pretty_name():\n"
++                  "    return 'Name'\n"
++                  "def run():\n"
++                  "    global pretty_status_message\n" );
++    if ( !function.isEmpty() )
++    {
++        script.write( "    pretty_status_message = lambda: 'before'\n"
++                      "    libcalamares.job.setprogress(0.1)\n" );
++        script.write( QStringLiteral( "    pretty_status_message = %1\n" ).arg( function ).toUtf8() );
++    }
++    script.write( "    libcalamares.job.setprogress(0.2)\n" );
++    script.close();
++
++    Calamares::JobQueue queue;
++    Calamares::job_ptr job( new Calamares::Python::Job( "main.py", dir.path() ) );
++    QStringList messages;
++    connect( job.data(),
++             &Calamares::Job::progress,
++             this,
++             [ & ]( qreal ) { messages.append( job->prettyStatusMessage() ); } );
++    QVERIFY( job->exec() );
++
++    QCOMPARE( messages.count(), function.isEmpty() ? 2 : 3 );
++    QCOMPARE( messages.first(), QStringLiteral( "Name" ) );
++    QCOMPARE( messages.last(), message );
++}
++
++QTEST_GUILESS_MAIN( PythonJobTests )
++
++#include "utils/moc-warnings.h"
++
++#include "Tests.moc"
