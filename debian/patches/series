@@ -20,3 +20,4 @@ partition-revert-gui-thread.patch
 job-progress-direct.patch
 locale-geoip-retry.patch
 python-status-message.patch
+partition-labels-colour.patch
